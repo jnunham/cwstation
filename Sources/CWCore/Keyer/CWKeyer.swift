@@ -133,7 +133,25 @@ public final class CWKeyer {
 
     // MARK: Keyer thread
 
+    /// Asks the scheduler for real-time treatment (as Core Audio threads do) so elements aren't
+    /// stretched when the Mac is busy: up to 0.5 ms of work, guaranteed within any 2 ms window.
+    private func makeRealtime() {
+        var policy = thread_time_constraint_policy_data_t(
+            period: 0,
+            computation: UInt32(Self.ticks(0.0005)),
+            constraint: UInt32(Self.ticks(0.002)),
+            preemptible: 1)
+        let count = mach_msg_type_number_t(MemoryLayout<thread_time_constraint_policy_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &policy) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                thread_policy_set(mach_thread_self(), thread_policy_flavor_t(THREAD_TIME_CONSTRAINT_POLICY), $0, count)
+            }
+        }
+        if result != KERN_SUCCESS { diag(.warning, "keyer", "Real-time scheduling unavailable (\(result)); timing may jitter under load") }
+    }
+
     private func run() {
+        makeRealtime()
         while true {
             wake.lock()
             while isIdle() { wake.wait() }

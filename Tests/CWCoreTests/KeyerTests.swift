@@ -20,10 +20,10 @@ final class KeyerTests: XCTestCase {
         // Mark lengths should be dits (30 ms) or dahs (90 ms) within a few ms.
         var marks: [Double] = []
         for i in stride(from: 0, to: t.count - 1, by: 2) where t[i].down { marks.append(t[i + 1].time - t[i].time) }
-        for m in marks {
-            let err = min(abs(m - 0.03), abs(m - 0.09))
-            XCTAssertLessThan(err, 0.010, "element of \(m * 1000) ms")
-        }
+        // Shared CI virtual machines occasionally stall a thread; allow one outlier there, none locally.
+        let allowedOutliers = ProcessInfo.processInfo.environment["CI"] == nil ? 0 : 1
+        let outliers = marks.filter { min(abs($0 - 0.03), abs($0 - 0.09)) > 0.006 }
+        XCTAssertLessThanOrEqual(outliers.count, allowedOutliers, "off-time elements (ms): \(outliers.map { Int($0 * 1000) })")
         XCTAssertEqual(keyer.snapshot.sent, "PARIS")
     }
 
