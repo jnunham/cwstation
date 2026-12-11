@@ -1,0 +1,365 @@
+import AppKit
+import Combine
+import CWCore
+import Foundation
+import UniformTypeIdentifiers
+
+/// Persistent preferences.
+struct AppSettings: Codable, Equatable {
+    var catPortPath: String? = nil          // nil = automatic
+    var keyingPortPath: String? = nil       // nil = sibling of the CAT port
+    var keyingSignal: KeyingSignal = .dtr
+    var demoRadio = false
+    var audioDeviceUID: String? = nil
+    var decoder = DecoderSettings()
+    var timing = SendTiming()
+    var syncRadioSpeed = true
+    var liveTyping = true                   // characters go to the queue as you type
+    var station = MacroContext()
+    var macros = MacroExpander.defaults
+
+    static let key = "CWStation.settings.v1"
+    static func load() -> AppSettings {
+        guard let d = UserDefaults.standard.data(forKey: key),
+              let s = try? JSONDecoder().decode(AppSettings.self, from: d) else { return AppSettings() }
+        return s
+    }
+    func save() { if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: Self.key) } }
+}
+
+enum TransmitOutput: Equatable {
+    case disarmed
+    case armed(String)
+    case error(String)
+}
+
+/// Wires radio control, keyer, audio and decoder together for the UI. All @Published properties are
+/// only mutated on the main thread.
+final class AppModel: ObservableObject {
+    @Published var settings = AppSettings.load() { didSet { settingsChanged(old: oldValue) } }
+
+    // Radio
+    @Published var connection: CATController.State = .disconnected
+    @Published var radio = RadioState()
+
+    // Transmit
+    @Published var keyer = KeyerSnapshot()
+    @Published var output: TransmitOutput = .disarmed
+    @Published var watchdogTripped = false
+
+    // Receive
+    @Published var decodedText = ""
+    @Published var decoderStatus = DecoderStatus()
+    @Published var audioError: String?
+    @Published var audioDevices: [AudioDevice] = []
+    @Published var ports: [SerialPortInfo] = []
+    let waterfall = WaterfallModel()
+
+    private(set) var cat: CATController
+    private let cwKeyer = CWKeyer()
+    private var keyLine: SerialKeyLine?
+    private let audio = AudioInput()
+    private let dsp = DispatchQueue(label: "dsp", qos: .userInitiated)
+    private let decoder: CWDecoder
+    private let spectrum = SpectrumAnalyzer(size: 1024, sampleRate: 8000, overlap: 0.5)
+    private var lastStatusPublish = Date.distantPast
+    private var pendingText = ""
+    private var lastRadioKS: Int?
+    private var eventMonitor: Any?
+
+    init() {
+        let s = AppSettings.load()
+        decoder = CWDecoder(sampleRate: AudioInput.outputRate, settings: s.decoder)
+        cat = AppModel.makeController(demo: s.demoRadio)
+        cwKeyer.timing = s.timing
+        wireCallbacks()
+        refreshDevices()
+        installKeyMonitor()
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.shutdown()
+        }
+    }
+
+    private static func makeController(demo: Bool) -> CATController {
+        if demo {
+            let sim = SimulatedFTDX10()
+            return CATController(profile: FTDX10Profile(),
+                                 transportFactory: { _, _, _ in sim.reopen() },
+                                 portLister: { [SerialPortInfo(path: "/dev/demo-ftdx10", vendorID: 0x10C4, productID: 0xEA70, interfaceNumber: 0, productName: "Demo FTDX10")] })
+        }
+        return CATController(profile: FTDX10Profile())
+    }
+
+    private func wireCallbacks() {
+        cat.onStateChange = { [weak self] st in DispatchQueue.main.async { self?.connectionChanged(st) } }
+        cat.onRadioState = { [weak self] r in DispatchQueue.main.async { self?.radioChanged(r) } }
+        cwKeyer.onUpdate = { [weak self] snap in DispatchQueue.main.async { self?.keyer = snap } }
+        cwKeyer.onWatchdog = { [weak self] in DispatchQueue.main.async { self?.watchdogTripped = true } }
+        decoder.onText = { [weak self] text in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.decodedText += text
+                if self.decodedText.count > 50_000 { self.decodedText = String(self.decodedText.suffix(40_000)) }
+            }
+        }
+        audio.onSamples = { [weak self] samples in self?.dsp.async { self?.processAudio(samples) } }
+    }
+
+    // MARK: Lifecycle
+
+    func start() {
+        connectRadio()
+        startAudio()
+    }
+
+    func shutdown() {
+        cwKeyer.shutdown()
+        keyLine?.close()
+        keyLine = nil
+        audio.stop()
+        cat.disconnect()
+        settings.save()
+    }
+
+    // MARK: Radio
+
+    func connectRadio() {
+        cat.connect(path: settings.demoRadio ? nil : settings.catPortPath)
+    }
+
+    func disconnectRadio() {
+        disarm()
+        cat.disconnect()
+    }
+
+    func setFrequency(kHz: Double) { cat.setFrequency(Int((kHz * 1000).rounded())) }
+    func setMode(_ m: OperatingMode) { cat.setMode(m) }
+    func enableBreakIn() { cat.setBreakIn(true) }
+
+    private func connectionChanged(_ st: CATController.State) {
+        connection = st
+        switch st {
+        case .connected:
+            if settings.syncRadioSpeed { cat.setKeyerSpeed(Int(settings.timing.wpm.rounded())) }
+        case .lost, .failed, .disconnected:
+            disarm()   // never leave a keying port open to a radio we can't see
+        case .searching:
+            break
+        }
+    }
+
+    private func radioChanged(_ r: RadioState) {
+        radio = r
+        // Operator turned the radio's speed knob: follow it.
+        if settings.syncRadioSpeed, let ks = r.keyerWPM, ks != lastRadioKS {
+            let first = lastRadioKS == nil
+            lastRadioKS = ks
+            if !first, Int(settings.timing.wpm.rounded()) != ks { settings.timing.wpm = Double(ks) }
+        }
+    }
+
+    func refreshDevices() {
+        audioDevices = AudioInput.inputDevices()
+        ports = SerialPortScanner.list()
+    }
+
+    // MARK: Transmit
+
+    /// Opens the keying port. Never happens automatically.
+    func arm() {
+        guard case .connected = connection else {
+            output = .error("Connect to the radio first."); return
+        }
+        if settings.demoRadio {
+            let rec = RecordingKeyLine()
+            cwKeyer.keyLine = rec
+            output = .armed("Demo (no transmitter)")
+            return
+        }
+        let path: String
+        if let manual = settings.keyingPortPath {
+            path = manual
+        } else {
+            let all = SerialPortScanner.list()
+            guard let catPath = cat.currentPath, let catInfo = all.first(where: { $0.path == catPath }),
+                  let k = SerialPortScanner.keyingPort(for: catInfo, in: all) else {
+                output = .error("Couldn't find the radio's Standard COM (keying) port. Choose it in Settings → Radio.")
+                return
+            }
+            path = k.path
+        }
+        do {
+            let line = try SerialKeyLine(path: path, signal: settings.keyingSignal)
+            keyLine = line
+            cwKeyer.keyLine = line
+            output = .armed(line.name)
+            diag(.info, "keyer", "Transmit armed: \(line.name)")
+        } catch {
+            output = .error(error.localizedDescription)
+        }
+    }
+
+    func disarm() {
+        cwKeyer.stop()
+        cwKeyer.keyLine = nil
+        keyLine?.close()
+        keyLine = nil
+        if case .armed = output { diag(.info, "keyer", "Transmit disarmed") }
+        output = .disarmed
+    }
+
+    var isArmed: Bool { if case .armed = output { return true }; return false }
+
+    func send(_ text: String) {
+        guard isArmed else { output = .error("Arm transmit first (the TX switch at top right)."); return }
+        let rejected = MorseCode.tokenize(text).rejected
+        if !rejected.isEmpty { diag(.warning, "keyer", "Not sendable, skipped: \(String(rejected))") }
+        cwKeyer.enqueue(text)
+    }
+
+    /// Live typing: each character goes straight to the queue.
+    func typed(_ text: String) { send(text) }
+
+    func editPending(_ text: String) { cwKeyer.setPending(text) }
+
+    func stopTransmit() {
+        cwKeyer.stop()
+        diag(.info, "keyer", "STOP")
+    }
+
+    func runMacro(_ m: Macro) {
+        let (text, missing) = MacroExpander.expand(m.text, context: settings.station)
+        if !missing.isEmpty { diag(.warning, "macro", "\(m.label): empty \(missing.joined(separator: ", "))") }
+        send((keyer.pending.isEmpty && keyer.current.isEmpty ? "" : " ") + text + " ")
+    }
+
+    func clearSent() { cwKeyer.clearSentHistory() }
+
+    // MARK: Receive
+
+    func startAudio() {
+        AudioInput.requestPermission { [weak self] ok in
+            guard let self else { return }
+            guard ok else {
+                self.audioError = "Microphone access is off for CWStation. Turn it on in System Settings → Privacy & Security → Microphone."
+                return
+            }
+            var uid = self.settings.audioDeviceUID
+            if uid == nil, let radio = self.audioDevices.first(where: { $0.isLikelyRadio }) {
+                uid = radio.uid
+                self.settings.audioDeviceUID = radio.uid
+            }
+            do {
+                try self.audio.start(deviceUID: uid)
+                self.audioError = nil
+            } catch {
+                self.audioError = error.localizedDescription
+                diag(.error, "audio", error.localizedDescription)
+            }
+        }
+    }
+
+    func selectTone(_ hz: Double) {
+        dsp.async { self.decoder.select(toneHz: hz) }
+        settings.decoder.autoTone = false
+        settings.decoder.toneHz = hz
+    }
+
+    func clearDecoded() { decodedText = "" }
+    func copyDecoded() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(decodedText, forType: .string)
+    }
+
+    func saveDecoded() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HHmm"
+        panel.nameFieldStringValue = "CW decode \(f.string(from: Date())).txt"
+        if panel.runModal() == .OK, let url = panel.url {
+            try? decodedText.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    private func processAudio(_ samples: [Float]) {
+        decoder.process(samples)
+        spectrum.process(samples) { power in waterfall.append(power: power, binHz: spectrum.binHz) }
+        let now = Date()
+        if now.timeIntervalSince(lastStatusPublish) > 0.066 {
+            lastStatusPublish = now
+            let st = decoder.status
+            DispatchQueue.main.async { self.decoderStatus = st }
+        }
+    }
+
+    // MARK: Settings
+
+    private func settingsChanged(old: AppSettings) {
+        settings.save()
+        if old.decoder != settings.decoder {
+            let d = settings.decoder
+            dsp.async { self.decoder.settings = d }
+        }
+        if old.timing != settings.timing {
+            cwKeyer.timing = settings.timing
+            let w = Int(settings.timing.wpm.rounded())
+            if settings.syncRadioSpeed, w != Int(old.timing.wpm.rounded()), case .connected = connection, w != radio.keyerWPM {
+                lastRadioKS = w
+                cat.setKeyerSpeed(w)
+            }
+        }
+        if old.audioDeviceUID != settings.audioDeviceUID && old.audioDeviceUID != nil { startAudio() }
+        if old.demoRadio != settings.demoRadio || old.catPortPath != settings.catPortPath {
+            disarm()
+            cat.disconnect()
+            cat = AppModel.makeController(demo: settings.demoRadio)
+            wireCallbacks()
+            connectRadio()
+        }
+        if old.keyingSignal != settings.keyingSignal || old.keyingPortPath != settings.keyingPortPath { disarm() }
+    }
+
+    // MARK: Keyboard: Esc = STOP (always, even while typing), F1–F12 = macros
+
+    private static let functionKeyCodes: [UInt16: Int] = [
+        122: 1, 120: 2, 99: 3, 118: 4, 96: 5, 97: 6, 98: 7, 100: 8, 101: 9, 109: 10, 103: 11, 111: 12,
+    ]
+
+    private func installKeyMonitor() {
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            if event.keyCode == 53 { self.stopTransmit(); return nil }
+            if let n = Self.functionKeyCodes[event.keyCode], let m = self.settings.macros.first(where: { $0.functionKey == n }) {
+                self.runMacro(m); return nil
+            }
+            return event
+        }
+    }
+}
+
+/// Rolling spectrogram for the waterfall view, written from the DSP queue and read by the view.
+final class WaterfallModel: ObservableObject {
+    static let rows = 160
+    let minHz = 200.0, maxHz = 1400.0
+    private let lock = NSLock()
+    private var data: [[Float]] = []
+    private var noiseFloor: Float = -80
+    @Published private(set) var revision = 0
+
+    func append(power: [Float], binHz: Double) {
+        let lo = Int(minHz / binHz), hi = min(power.count - 1, Int(maxHz / binHz))
+        guard hi > lo else { return }
+        let row = power[lo...hi].map { 10 * log10($0 + 1e-12) }
+        let sorted = row.sorted()
+        noiseFloor = 0.95 * noiseFloor + 0.05 * sorted[sorted.count / 4]
+        let floor = noiseFloor
+        let scaled = row.map { max(0, min(1, ($0 - floor) / 40)) }
+        lock.lock()
+        data.append(scaled)
+        if data.count > Self.rows { data.removeFirst(data.count - Self.rows) }
+        lock.unlock()
+        DispatchQueue.main.async { self.revision &+= 1 }
+    }
+
+    func snapshot() -> [[Float]] { lock.lock(); defer { lock.unlock() }; return data }
+}

@@ -1,0 +1,62 @@
+name: Build and release
+
+# Every push to main: test, build CWStation.app, and refresh the rolling "latest" pre-release.
+# Tag vX.Y.Z: same, plus a versioned release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Unit tests
+        run: swift test
+
+      - name: Build app
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then export VERSION="${GITHUB_REF_NAME#v}"; else export VERSION="0.0.0-${GITHUB_SHA::7}"; fi
+          ./scripts/build-app.sh
+          ditto -c -k --keepParent build/CWStation.app build/CWStation-macOS.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CWStation-macOS
+          path: build/CWStation-macOS.zip
+
+      - name: Publish rolling "latest" pre-release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest build/CWStation-macOS.zip \
+            --prerelease --target "$GITHUB_SHA" \
+            --title "Latest build (${GITHUB_SHA::7})" \
+            --notes "Automatic build of main at ${GITHUB_SHA}. Ad-hoc signed: on first launch, right-click CWStation.app → Open (or run: xattr -dr com.apple.quarantine CWStation.app)."
+
+      - name: Publish versioned release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" build/CWStation-macOS.zip \
+            --title "CW Station $GITHUB_REF_NAME" --generate-notes
