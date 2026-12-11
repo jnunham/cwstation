@@ -8,6 +8,10 @@ public struct KeyerSnapshot: Equatable {
     public var pending: String = ""     // editable, not yet sent
     public var isSending = false
     public var keyDown = false
+
+    public init(sent: String = "", current: String = "", pending: String = "", isSending: Bool = false, keyDown: Bool = false) {
+        self.sent = sent; self.current = current; self.pending = pending; self.isSending = isSending; self.keyDown = keyDown
+    }
 }
 
 /// Text-to-CW keyer that drives a `KeyLine` with precise timing on a dedicated thread.

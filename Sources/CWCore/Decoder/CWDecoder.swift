@@ -22,6 +22,7 @@ public struct DecoderStatus: Equatable {
     public var confidence: Double = 0
     /// 0…1 for a level meter.
     public var level: Double = 0
+    public init() {}
 }
 
 /// Streaming CW decoder.
