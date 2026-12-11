@@ -14,6 +14,7 @@ public enum SerialError: Error, LocalizedError {
     case open(String, Int32)
     case configure(String, Int32)
     case io(String, Int32)
+    case lineControl(String, Int32)
     case closed
 
     public var errorDescription: String? {
@@ -23,8 +24,10 @@ public enum SerialError: Error, LocalizedError {
             if e == EACCES { return "No permission to open \(p)." }
             if e == ENOENT { return "\(p) no longer exists. Is the radio switched on and the USB cable connected?" }
             return "Could not open \(p): \(String(cString: strerror(e)))"
-        case .configure(let p, let e): return "Could not configure \(p): \(String(cString: strerror(e)))"
+        case .configure(let p, let e): return "Could not configure \(p): \(String(cString: strerror(e))) (error \(e))"
         case .io(let p, let e): return "Serial I/O error on \(p): \(String(cString: strerror(e)))"
+        case .lineControl(let p, let e):
+            return "\(p) doesn't allow DTR/RTS control (\(String(cString: strerror(e)))). It may not be the radio's Standard COM port; choose the keying port in Settings → Radio."
         case .closed: return "The serial port is closed."
         }
     }
@@ -65,16 +68,45 @@ public final class SerialPort: ByteTransport {
 
     deinit { close() }
 
-    public func open(baud: Int, stopBits: Int = 2, exclusive: Bool = true) throws {
+    /// Opens the port.
+    /// - Parameter lineControlOnly: for a port used only to drive DTR/RTS (CW keying). Data settings
+    ///   are then best-effort: some USB serial drivers refuse them on the second port of a dual UART,
+    ///   and keying doesn't need them. Line control itself is verified and must work.
+    public func open(baud: Int, stopBits: Int = 2, exclusive: Bool = true, lineControlOnly: Bool = false) throws {
         let f = Darwin.open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
         guard f >= 0 else { throw SerialError.open(path, errno) }
         // Lines low first, before anything else can happen.
         var bits = SerialIoctl.TIOCM_DTR | SerialIoctl.TIOCM_RTS
-        _ = ioctl(f, SerialIoctl.TIOCMBIC, &bits)
+        let lineControlWorks = ioctl(f, SerialIoctl.TIOCMBIC, &bits) == 0
+        let lineError = errno
 
         if exclusive && ioctl(f, SerialIoctl.TIOCEXCL) != 0 {
             let e = errno; Darwin.close(f); throw SerialError.open(path, e == 0 ? EBUSY : e)
         }
+
+        if lineControlOnly {
+            guard lineControlWorks else {
+                Darwin.close(f)
+                throw SerialError.lineControl(path, lineError)
+            }
+            // Ask the driver to drop DTR/RTS when the port closes (also on crash). Not fatal if refused:
+            // close() clears both lines explicitly, and macOS ports default to HUPCL.
+            var t = termios()
+            if tcgetattr(f, &t) == 0 {
+                t.c_cflag |= tcflag_t(CLOCAL | HUPCL)
+                t.c_cflag &= ~SerialIoctl.hardwareFlowControl
+                if tcsetattr(f, TCSANOW, &t) != 0 {
+                    diag(.warning, "serial", "\(path): driver refused port settings (\(String(cString: strerror(errno)))); continuing, keying only needs DTR/RTS")
+                }
+            } else {
+                diag(.warning, "serial", "\(path): couldn't read port settings (\(String(cString: strerror(errno)))); continuing")
+            }
+            _ = ioctl(f, SerialIoctl.TIOCMBIC, &bits)
+            lock.lock(); fd = f; lock.unlock()
+            diag(.info, "serial", "Opened \(path) for line control")
+            return
+        }
+
         var t = termios()
         guard tcgetattr(f, &t) == 0 else { let e = errno; Darwin.close(f); throw SerialError.configure(path, e) }
         cfmakeraw(&t)

@@ -23,7 +23,7 @@ public final class SerialKeyLine: KeyLine {
         port = SerialPort(path: path)
         self.signal = signal
         // Baud rate is irrelevant for line keying; open exclusively so nothing else can toggle the lines.
-        try port.open(baud: 9600, stopBits: 1, exclusive: true)
+        try port.open(baud: 9600, stopBits: 1, exclusive: true, lineControlOnly: true)
         port.setDTR(false)
         port.setRTS(false)
     }
