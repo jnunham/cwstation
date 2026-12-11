@@ -46,6 +46,10 @@ final class AppModel: ObservableObject {
     @Published var keyer = KeyerSnapshot()
     @Published var output: TransmitOutput = .disarmed
     @Published var watchdogTripped = false
+    /// Shown when a macro couldn't be sent because a field it uses is empty.
+    @Published var macroWarning: String?
+    /// Shown when the app is keying but the radio never reports transmitting.
+    @Published var txWarning: String?
 
     // Receive
     @Published var decodedText = ""
@@ -193,7 +197,9 @@ final class AppModel: ObservableObject {
             keyLine = line
             cwKeyer.keyLine = line
             output = .armed(line.name)
-            diag(.info, "keyer", "Transmit armed: \(line.name)")
+            txWarning = nil
+            let info = ports.first { $0.path == path }
+            diag(.info, "keyer", "Transmit armed: \(line.name) (USB interface \(info?.interfaceNumber.map(String.init) ?? "?"), CAT on \(cat.currentPath ?? "?"))")
         } catch {
             output = .error(error.localizedDescription)
         }
@@ -214,7 +220,35 @@ final class AppModel: ObservableObject {
         guard isArmed else { output = .error("Arm transmit first (the TX switch at top right)."); return }
         let rejected = MorseCode.tokenize(text).rejected
         if !rejected.isEmpty { diag(.warning, "keyer", "Not sendable, skipped: \(String(rejected))") }
+        if !keyer.isSending, case .armed(let line) = output {
+            diag(.info, "keyer", "Sending via \(line): \(text.trimmingCharacters(in: .whitespaces))")
+            watchForTransmit()
+        }
         cwKeyer.enqueue(text)
+    }
+
+    /// If we've been keying for a while and CAT never shows the radio transmitting, say why that
+    /// usually happens instead of failing silently.
+    private func watchForTransmit() {
+        guard !settings.demoRadio else { return }
+        final class Watch { var checks = 0 }
+        let watch = Watch()
+        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            watch.checks += 1
+            if self.radio.transmitting == true { self.txWarning = nil; timer.invalidate(); return }
+            if !self.keyer.isSending || watch.checks >= 12 {
+                timer.invalidate()
+                guard watch.checks >= 6, self.isArmed else { return }
+                var reasons: [String] = []
+                if self.radio.breakIn == false { reasons.append("Break-in (BK-IN) is off, so keying only makes sidetone") }
+                if let m = self.radio.mode, !m.isCW { reasons.append("The radio is in \(m.rawValue), not CW") }
+                reasons.append("PC KEYING on the radio (CW settings, menu 02-16) must be \(self.settings.keyingSignal.rawValue), matching Settings → Radio → Keying line")
+                reasons.append("The keying port must be the radio's other USB serial port, not the CAT port (Settings → Radio → Keying port)")
+                self.txWarning = "The app keyed \(self.settings.keyingSignal.rawValue) but the radio didn't report transmitting. Check: " + reasons.joined(separator: "; ") + "."
+                diag(.warning, "keyer", "No TX reported by radio while keying. BI=\(String(describing: self.radio.breakIn)) mode=\(self.radio.mode?.rawValue ?? "?")")
+            }
+        }
     }
 
     /// Live typing: each character goes straight to the queue.
@@ -227,10 +261,30 @@ final class AppModel: ObservableObject {
         diag(.info, "keyer", "STOP")
     }
 
+    /// Sends a macro only if every field it uses is filled in, so you never send "CQ DE  K".
     func runMacro(_ m: Macro) {
         let (text, missing) = MacroExpander.expand(m.text, context: settings.station)
-        if !missing.isEmpty { diag(.warning, "macro", "\(m.label): empty \(missing.joined(separator: ", "))") }
+        if !missing.isEmpty {
+            let names = Array(Set(missing)).sorted().map(MacroExpander.friendlyName)
+            macroWarning = "“\(m.label)” wasn't sent because it needs \(names.joined(separator: ", ")). Fill it in and press the macro again."
+            diag(.warning, "macro", "\(m.label) not sent; empty: \(missing.joined(separator: ", "))")
+            return
+        }
+        macroWarning = nil
         send((keyer.pending.isEmpty && keyer.current.isEmpty ? "" : " ") + text + " ")
+    }
+
+    /// Which fields the macros use, so the main window can flag empty ones.
+    var fieldsUsedByMacros: Set<String> {
+        var used = Set<String>()
+        for m in settings.macros {
+            var rest = Substring(m.text)
+            while let open = rest.firstIndex(of: "{"), let close = rest[open...].firstIndex(of: "}") {
+                used.insert(rest[rest.index(after: open)..<close].uppercased())
+                rest = rest[rest.index(after: close)...]
+            }
+        }
+        return used
     }
 
     func clearSent() { cwKeyer.clearSentHistory() }

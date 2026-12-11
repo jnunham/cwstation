@@ -28,10 +28,25 @@ public final class SerialKeyLine: KeyLine {
         port.setRTS(false)
     }
 
+    /// Number of key-downs where reading the line back didn't show it raised.
+    public private(set) var verifyFailures = 0
+    private var reportedFailure = false
+
     public func setKey(_ down: Bool) {
         switch signal {
         case .dtr: port.setDTR(down)
         case .rts: port.setRTS(down)
+        }
+        guard down else { return }
+        // Read the line back so a driver that ignores DTR/RTS shows up in Diagnostics.
+        let lines = port.modemLines()
+        let raised = signal == .dtr ? lines?.dtr : lines?.rts
+        if raised != true {
+            verifyFailures += 1
+            if !reportedFailure {
+                reportedFailure = true
+                diag(.error, "keyer", "Set \(signal.rawValue) high on \(port.path) but the driver reports it is \(raised == nil ? "unreadable" : "still low")")
+            }
         }
     }
 

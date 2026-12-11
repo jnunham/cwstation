@@ -36,6 +36,15 @@ struct Banners: View {
                     Button("Dismiss") { model.watchdogTripped = false }
                 }
             }
+            if let msg = model.macroWarning {
+                Banner(kind: .warning, text: msg) { Button("Dismiss") { model.macroWarning = nil } }
+            }
+            if let msg = model.txWarning {
+                Banner(kind: .warning, text: msg) {
+                    if model.radio.breakIn == false { Button("Turn on break-in") { model.enableBreakIn() } }
+                    Button("Dismiss") { model.txWarning = nil }
+                }
+            }
             if case .error(let msg) = model.output {
                 Banner(kind: .warning, text: msg) { Button("Dismiss") { model.output = .disarmed } }
             }

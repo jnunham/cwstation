@@ -36,6 +36,21 @@ public struct MacroContext: Codable, Equatable {
 public enum MacroExpander {
     public static let variables = ["MYCALL", "CALL", "RST", "PARK", "NAME", "QTH", "STATE", "THEIRNAME"]
 
+    /// What to call a variable when telling the operator it's empty.
+    public static func friendlyName(_ v: String) -> String {
+        switch v {
+        case "MYCALL": return "your callsign (My call)"
+        case "CALL": return "their callsign (Their call)"
+        case "RST", "REPORT": return "the signal report (RST)"
+        case "PARK", "MYPARK": return "your park (My park)"
+        case "NAME", "MYNAME": return "your name (Settings → Station)"
+        case "QTH": return "your QTH (Settings → Station)"
+        case "STATE": return "your state (State)"
+        case "THEIRNAME": return "their name (Name)"
+        default: return "{\(v)}, which isn't a known variable"
+        }
+    }
+
     /// Expands {VARIABLES}. Returns the text and the names of variables that were empty or unknown,
     /// so the UI can warn before sending "TU  73" with a missing callsign.
     public static func expand(_ template: String, context: MacroContext) -> (text: String, missing: [String]) {

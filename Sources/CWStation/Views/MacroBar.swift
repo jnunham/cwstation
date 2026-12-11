@@ -7,11 +7,21 @@ struct MacroBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            let used = model.fieldsUsedByMacros
             HStack(spacing: 10) {
-                QSOField(label: "Call", text: $model.settings.station.theirCall, width: 110)
-                QSOField(label: "RST", text: $model.settings.station.report, width: 56)
-                QSOField(label: "Name", text: $model.settings.station.theirName, width: 90)
-                QSOField(label: "My park", text: $model.settings.station.myPark, width: 100)
+                QSOField(label: "My call", text: $model.settings.station.myCall, width: 100,
+                         needed: used.contains("MYCALL"))
+                QSOField(label: "My park", text: $model.settings.station.myPark, width: 96,
+                         needed: used.contains("PARK") || used.contains("MYPARK"))
+                QSOField(label: "State", text: $model.settings.station.myState, width: 44,
+                         needed: used.contains("STATE"))
+                Divider().frame(height: 20)
+                QSOField(label: "Their call", text: $model.settings.station.theirCall, width: 100,
+                         needed: used.contains("CALL"))
+                QSOField(label: "RST", text: $model.settings.station.report, width: 52,
+                         needed: used.contains("RST"))
+                QSOField(label: "Name", text: $model.settings.station.theirName, width: 80,
+                         needed: false)
                 Button("Clear QSO") {
                     model.settings.station.theirCall = ""
                     model.settings.station.theirName = ""
@@ -19,9 +29,6 @@ struct MacroBar: View {
                 }
                 .buttonStyle(.borderless)
                 Spacer()
-                if model.settings.station.myCall.isEmpty {
-                    SettingsLink { Text("Set your callsign in Settings → Station") }.font(.caption)
-                }
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 8) {
                 ForEach(model.settings.macros) { m in
@@ -32,7 +39,7 @@ struct MacroBar: View {
                         }
                         .frame(maxWidth: .infinity, minHeight: 34)
                     }
-                    .help(MacroExpander.expand(m.text, context: model.settings.station).text)
+                    .help("Sends: " + MacroExpander.expand(m.text, context: model.settings.station).text)
                 }
             }
         }
@@ -43,6 +50,8 @@ struct QSOField: View {
     let label: String
     @Binding var text: String
     let width: CGFloat
+    /// Outlined when a macro uses this field and it's empty.
+    var needed = false
 
     var body: some View {
         HStack(spacing: 4) {
@@ -51,6 +60,8 @@ struct QSOField: View {
                 .font(.system(.body, design: .monospaced))
                 .textFieldStyle(.roundedBorder)
                 .frame(width: width)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.orange, lineWidth: needed && text.isEmpty ? 1.5 : 0))
+                .help(needed && text.isEmpty ? "A macro uses this field and it's empty" : label)
         }
     }
 }
