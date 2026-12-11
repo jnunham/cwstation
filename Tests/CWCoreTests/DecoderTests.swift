@@ -86,8 +86,9 @@ final class DecoderTests: XCTestCase {
         var a = SignalSynth(); a.toneHz = 500; a.wpm = 22; a.snrDB = 10
         var b = SignalSynth(); b.toneHz = 900; b.wpm = 28; b.snrDB = 10; b.seed = 7
         let x = a.render("TEST DE K1ABC"), y = b.render("CQ CQ DE N0XYZ N0XYZ K")
-        let n = max(x.count, y.count)
-        let mix = (0..<n).map { ($0 < x.count ? x[$0] : 0) + ($0 < y.count ? y[$0] : 0) }
+        var mix = [Float](repeating: 0, count: max(x.count, y.count))
+        for i in 0..<x.count { mix[i] += x[i] }
+        for i in 0..<y.count { mix[i] += y[i] }
         let (out, _) = decode(mix, configure: { $0.select(toneHz: 900) })
         XCTAssertTrue(out.contains("N0XYZ"), out)
         XCTAssertFalse(out.contains("K1ABC"), out)
