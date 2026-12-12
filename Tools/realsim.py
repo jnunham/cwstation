@@ -19,7 +19,7 @@ def keyed(text, wpm, tone, fs=FS, jitter=0.0, dahratio=3.0, rng=None, lead=0.6, 
         x = np.pad(x, (0, max(0, total - len(x))))[:total]
     return x
 
-def radio(sig, snr_db, rng, filt='ssb', pitch=600, agc='fast', qsb=None, qrn=0.0):
+def radio(sig, snr_db, rng, filt='ssb', pitch=600, agc='fast', qsb=None, qrn=0.0, agc_decay=None):
     n = len(sig)
     sigma = np.sqrt(0.5 / 10 ** (snr_db / 10) * (FS / 2) / 2500)
     x = sig + rng.standard_normal(n) * sigma
@@ -42,12 +42,12 @@ def radio(sig, snr_db, rng, filt='ssb', pitch=600, agc='fast', qsb=None, qrn=0.0
     if filt == 'ssb':
         sos = butter(6, [300, 2700], btype='band', fs=FS, output='sos')
     else:
-        w = {'cw500': 250, 'cw300': 150, 'cw250': 125}[filt]
+        w = {'cw500': 250, 'cw300': 150, 'cw250': 125, 'cw100': 50, 'cw50': 25}[filt]
         sos = butter(6, [pitch - w, pitch + w], btype='band', fs=FS, output='sos')
     x = sosfilt(sos, x)
     if agc:
         attack = 1 - np.exp(-1 / (0.002 * FS))
-        decay = 1 - np.exp(-1 / ({'fast': 0.08, 'mid': 0.3, 'slow': 1.0}[agc] * FS))
+        decay = 1 - np.exp(-1 / ((agc_decay or {'fast': 0.08, 'mid': 0.3, 'slow': 1.0}[agc]) * FS))
         # peak-follower AGC with a max-gain cap, like a real receiver (C for speed)
         x = np.ascontiguousarray(x, dtype=np.float64); out = np.empty_like(x)
         _lib.agc(x.ctypes.data_as(ctypes.c_void_p), out.ctypes.data_as(ctypes.c_void_p), n,
@@ -57,6 +57,7 @@ def radio(sig, snr_db, rng, filt='ssb', pitch=600, agc='fast', qsb=None, qrn=0.0
 
 TEXT = 'CQ POTA DE W1AW W1AW K'
 TEXT2 = 'TU 5NN K/1234 73 E E'
+CONTEST = 'W1AW 5NN CT TU K8ABC 5NN MI ? AGN 5NN MI TU'
 
 def scenario(name, seed):
     rng = np.random.default_rng(seed)
@@ -117,10 +118,37 @@ def scenario(name, seed):
         return radio(a, -6, rng, 'ssb'), TEXT
     if name == 'undecodable_m10db':
         return radio(a, -10, rng, 'ssb'), TEXT
+    if name in ('contest_crowded', 'contest_crowded_qsb'):
+        # target at pitch, 30 WPM contest exchanges; four other stations come and go around it
+        t = keyed(CONTEST, 30, 600, jitter=0.05, rng=rng)
+        n = len(t); sig = t.copy()
+        for f, amp, w in [(380, 3.0, 34), (810, 2.0, 26), (950, 1.5, 32), (1150, 4.0, 28)]:
+            pos = 0
+            while pos < n:
+                gap = int(rng.uniform(0.3, 2.0) * FS)
+                burst = keyed(rng.choice(['CQ TEST N2XX', 'K9ZZ 5NN IL', 'TU W4YY TEST', '5NN OH', 'QRZ?']), w * rng.uniform(0.9, 1.1), f,
+                              jitter=0.05, rng=rng, lead=0.05, amp=amp)
+                seg = burst[:max(0, n - pos - gap)]
+                sig[pos + gap:pos + gap + len(seg)] += seg
+                pos += gap + len(burst)
+        return radio(sig, 15, rng, 'ssb', agc_decay=0.05, qsb=(0.3, 15) if name.endswith('qsb') else None), CONTEST
+    if name in ('cw50_strong', 'cw100_strong', 'cw250_strong'):
+        t = keyed(CONTEST, 28, 600, jitter=0.05, rng=rng)
+        return radio(t, 15, rng, name.split('_')[0], qsb=(0.25, 12)), CONTEST
+    if name == 'cw50_weak':
+        t = keyed(CONTEST, 22, 600, jitter=0.05, rng=rng)
+        return radio(t, 0, rng, 'cw50'), CONTEST
+    if name == 'strong_qsb_20db':
+        t = keyed(CONTEST, 28, 600, jitter=0.05, rng=rng)
+        return radio(t, 20, rng, 'ssb', qsb=(0.3, 20)), CONTEST
+    if name == 'harsh_agc_strong':
+        t = keyed(CONTEST, 32, 600, jitter=0.05, rng=rng)
+        return radio(t, 25, rng, 'ssb', agc_decay=0.03), CONTEST
     if name == 'noise_only':
         return radio(np.zeros(20 * FS), 0, rng, 'ssb'), ''
     raise ValueError(name)
 
+CONTEST_SET = ['contest_crowded', 'contest_crowded_qsb', 'strong_qsb_20db', 'harsh_agc_strong', 'cw50_strong', 'cw100_strong', 'cw250_strong', 'cw50_weak']
 GIBBERISH = ['qrn_8db', 'qrn_noise_only', 'qsb_deep_3db', 'marginal_m6db', 'undecodable_m10db', 'noise_only',
              'weak_at_pitch_strong_qrm', 'cw500_agc_3db', 'ssb_agc_m3db', 'sloppy_fist', 'ssb_agc_10db', 'qrm_strong_180hz']
 SCENARIOS = ['ssb_agc_10db', 'cw500_agc_10db', 'cw500_agc_3db', 'ssb_agc_0db', 'agc_slow_6db', 'qrm_strong_180hz',

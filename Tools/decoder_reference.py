@@ -65,7 +65,7 @@ class Path:
 
     def level(self, pw, ref, unit, sink):
         """sink(is_mark, seconds) for finished intervals, sink(None, gap_so_far) while in a gap."""
-        zdb = 10 * np.log10((pw / ref if self.robust else pw) + 1e-20)
+        zdb = 10 * np.log10((pw / ref if (self.robust and getattr(self, 'normalise', True)) else pw) + 1e-20)
         u = unit
         k = int(round(min(0.012, max(0.002, 0.25 * u)) / DT))
         self.Lsm = (self.Lsm + [10 ** (zdb / 10)])[-max(1, k):]
@@ -198,16 +198,28 @@ class Decoder3:
         sig = self.slow > 4 * noise
         near = np.convolve(sig.astype(float), np.ones(13), mode='same') > 0
         quiet = passband & ~near
-        if quiet.sum() >= 5: ref = np.percentile(p[quiet], 40)
+        if getattr(self, 'ref_p10', False):
+            # quietest 10% of the passband this frame: stays on noise even with several stations keying
+            ref = np.percentile(p, 10) if getattr(self, 'ref_all', True) else (np.percentile(p[passband], 10) if passband.sum() >= 10 else np.percentile(p, 10))
+        elif quiet.sum() >= 5: ref = np.percentile(p[quiet], 40)
         elif passband.sum() >= 5: ref = np.percentile(p[passband], 20)
         else: ref = np.percentile(p, 20)
-        self.ref_hist = (self.ref_hist + [ref])[-10:]
+        self.ref_hist = (self.ref_hist + [ref])[-getattr(self, "ref_len", 10):]
         refs = np.median(self.ref_hist) + 1e-20
         self.ref_ring = (self.ref_ring + [refs])[-int(1.6 / DT):]
-        self.narrow = passband.sum() < 0.6 * self.K
+        if getattr(self, 'edge_narrow', False):
+            # a narrow radio filter leaves a deep stopband: the quietest channels sit far below the median
+            # either most channels sit far (>20 dB) below the upper quartile (CW 250–500 Hz filters),
+            # or a few channels tower >40 dB over the rest (50–100 Hz filters)
+            p75 = np.percentile(self.slow, 75)
+            self.narrow = (np.mean(self.slow > p75 / 100) < 0.6) or (self.slow.max() > 1e4 * np.median(self.slow))
+        else:
+            self.narrow = passband.sum() < 0.6 * self.K
+        self.passband = passband
+        self.p_hist = (getattr(self, 'p_hist', []) + [p])[-5:]
         self.sig = sig
         self.update_wanted()
-        zr = p / refs
+        zr = p / (np.median(p) + 1e-30) if getattr(self, 'hist_median', False) else p / refs
         self.sm = (self.sm + [zr])[-5:]
         self.hist[:, self.hp] = 10 * np.log10(np.mean(self.sm, axis=0) + 1e-12)
         self.hp = (self.hp + 1) % self.H; self.filled = min(self.H, self.filled + 1)

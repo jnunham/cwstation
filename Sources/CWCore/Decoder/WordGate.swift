@@ -10,7 +10,7 @@ import Foundation
 /// * Anything else needs a clean, strong signal with tidy timing.
 /// * Short runs of E/T/I/A/N/M/S (what noise and static decode as) need a very strong signal.
 ///
-/// `squelch`: 0 = off (show everything as it's decoded), 3 = default, 10 = only solid copy.
+/// `squelch`: 0 = off (show everything as it's decoded), 2 = default, 10 = only solid copy.
 public final class WordGate {
     public var squelch: Double
     /// Accepted text, a word at a time (word + " "), or characters as they come when squelch is off.
@@ -20,7 +20,7 @@ public final class WordGate {
 
     private var chars: [(ch: String, snr: Double, timingError: Double)] = []
 
-    public init(squelch: Double = 3) { self.squelch = squelch }
+    public init(squelch: Double = 2) { self.squelch = squelch }
 
     public func character(_ ch: String, snr: Double, timingError: Double) {
         if squelch <= 0 { onText?(ch); return }
@@ -52,9 +52,9 @@ public final class WordGate {
         let snr = chars.map(\.snr).reduce(0, +) / n
         let terr = chars.map(\.timingError).reduce(0, +) / n
         if unknown > 0 && (unknown / n > 0.25 || n <= 3) { return false }
-        if isPlausible(word) { return snr >= 4 + q && terr <= 0.45 }
+        if isPlausible(word) { return snr >= 2 + 0.7 * q && terr <= 0.45 }
         if n <= 3 && word.allSatisfy({ noisy.contains($0) }) && snr < 13 + q { return false }
-        return snr >= 8 + q && terr <= 0.30
+        return snr >= 6 + q && terr <= 0.30
     }
 
     static let noisy: Set<Character> = Set("ETIANMS")
@@ -63,8 +63,8 @@ public final class WordGate {
     CQ DE K KN BK SK AR TU TNX TKS 73 72 88 GM GA GE GN UR RST NAME QTH RIG ANT PWR WX HR ES FB OM YL XYL
     DR OP AGN PSE QSL QRZ QRL QRM QRN QSB QRP QRO QRS QRQ QSY QSO QRT QRV QRX QRU QSK CFM CUL BURO LOTW EQSL
     POTA SOTA WWFF IOTA TEST CONTEST NR R RR ROGER ABT ALL BTU CPY COPY FER GUD HPE HW INFO MNI NIL NW SRI
-    TEMP WID WKD WRK YRS VY 5NN 599 59 579 589 559 569 549 539 529 449 TU EE E DX P2P REF PARK SIG HI
-    UP DN DWN TIA AA TT <BT> <AR> <SK> <KN> <BK> <AS>
+    TEMP WID WKD WRK YRS VY 5NN 599 59 579 589 559 569 549 539 529 449 TU DX P2P REF PARK SIG HI
+    UP DN DWN TIA <BT> <AR> <SK> <KN> <BK> <AS>
     """.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init))
 
     static let regions: Set<String> = Set("""
@@ -78,7 +78,7 @@ public final class WordGate {
 
     static func isPlausible(_ raw: String) -> Bool {
         let w = raw.trimmingCharacters(in: CharacterSet(charactersIn: "?/.,="))
-        guard !w.isEmpty else { return false }
+        guard !w.isEmpty else { return raw.contains("?") }      // "?" alone = "repeat" in contests
         if vocabulary.contains(w) || regions.contains(w) { return true }
         if matches(callsign, w) || matches(park, w) { return true }
         if matches(number, w) && w.contains(where: \.isNumber) { return true }

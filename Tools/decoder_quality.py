@@ -17,8 +17,8 @@ from decoder_timing import Timing, REV
 VOCAB = set("""CQ DE K KN BK SK AR TU TNX TKS 73 72 88 GM GA GE GN UR RST NAME QTH RIG ANT PWR WX HR ES FB OM YL XYL
 DR OP AGN PSE QSL QRZ QRL QRM QRN QSB QRP QRO QRS QRQ QSY QTH QSO QRT QRV QRX QRU QSK CFM CUL BURO LOTW EQSL
 POTA SOTA WWFF IOTA TEST CONTEST NR R RR ROGER ABT ALL BTU CPY COPY FER GUD HPE HW INFO MNI NIL NW PSE SRI
-TEMP WID WKD WRK YRS VY 5NN 599 59 579 589 559 569 549 539 529 449 559 TU EE E DX P2P REF PARK SIG HI
-UP DN DWN QRP TIA AA TT""".split())
+TEMP WID WKD WRK YRS VY 5NN 599 59 579 589 559 569 549 539 529 449 559 TU DX P2P REF PARK SIG HI
+UP DN DWN QRP TIA""".split())
 STATES = set("""AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR
 PA RI SC SD TN TX UT VT VA WA WV WI WY DC AB BC MB NB NL NS ON PE QC SK NT NU YT""".split())
 CALL = re.compile(r'^([A-Z0-9]{1,3}/)?[A-Z]{0,2}[0-9]?[A-Z]{1,2}[0-9][A-Z0-9]{0,3}[A-Z](/[A-Z0-9]{1,4})?$')
@@ -29,7 +29,8 @@ NOISY = set('ETIANMS')                          # what noise usually decodes as 
 
 def plausible(word):
     w = word.strip('?/.,=')
-    if not w: return False
+    if not w: return '?' in word          # "?" on its own means "repeat" in contests
+    if word.endswith('?') and (w in VOCAB or CALL.match(w)): return True
     if w in VOCAB or w in STATES: return True
     if CALL.match(w) or PARK.match(w): return True
     if NUMBER.match(w) and any(ch.isdigit() for ch in w): return True
@@ -69,10 +70,10 @@ class WordGate:
         if q <= 0: return True
         if unknown and (unknown / n > 0.25 or n <= 3): return False
         if good:
-            return snr >= 4 + q and terr <= 0.45
+            return snr >= 2 + 0.7 * q and terr <= 0.45
         # not a known word, callsign or number: needs a clean, strong signal and tidy timing
         if all(ch in NOISY for ch in word) and n <= 3 and snr < 13 + q: return False
-        return snr >= 8 + q and terr <= 0.30
+        return snr >= 6 + q and terr <= 0.30
 
 
 class Path4(Path):
@@ -134,13 +135,15 @@ class Timing4(Timing):
 
 
 class Decoder4(Decoder3):
-    def __init__(self, pitch=600.0, manual_wpm=None, mode='auto', squelch=3.0, blanker=True, gate=True, nb_k=8.0, nb_hang=12):
+    def __init__(self, pitch=600.0, manual_wpm=None, mode='auto', squelch=3.0, blanker=True, gate=True, nb_k=8.0, nb_hang=12, ref_p10=False, broadband=False, ref_len=10, normalise=True):
+        self.ref_p10 = ref_p10; self.broadband = broadband; self.ref_len = ref_len
         self.nb_k = nb_k; self.nb_hang = nb_hang
         self.gate = WordGate(squelch); self.use_gate = gate; self.squelch = squelch
         self.blanker = blanker; self.blank_left = 0; self.raw = ''
         super().__init__(pitch, manual_wpm, mode)
         self.paths = {'sensitive': Path4(False), 'robust': Path4(True)}
         for pth in self.paths.values(): pth.extra_gate = max(0.0, squelch - 3) * 0.7
+        for pth in self.paths.values(): pth.normalise = normalise
         self.timing = self.new_timing()
 
     def new_timing(self):
@@ -199,6 +202,7 @@ class Decoder4(Decoder3):
         if getattr(self, 'qrn', False): self.wanted = 'robust'
 
     def switch(self, k, tone=None):
+        for pth in self.paths.values(): pth.normalise = getattr(self.paths['robust'], 'normalise', True)
         self.target = k; self.challenger = None; self.chal_frames = 0; self.inactive_frames = 0
         self.tone = tone if tone is not None else self.fine_tone(self.freqs[k])
         for p in self.paths.values(): p.reset()
@@ -222,7 +226,19 @@ def _frame_with_inst(self, p):
     self.base_ring = (self.base_ring + [self.base])[-int(1.6 / DT):]
     # Static crash = the quiet channels jump >= nb_k within 8 ms (AGC recovery rises far slower).
     ir = self.inst_ring
-    jump = len(ir) > 5 and ir[-1] > self.nb_k * min(ir[-5:-1]) and ir[-1] > self.nb_k / 2 * self.base
+    if getattr(self, 'edge_narrow', False) and self.narrow:
+        jump = False                       # behind a narrow filter the radio has already confined crashes
+    elif getattr(self, 'broadband', False):
+        # Static crash = most passband channels jump >= nb_k within 8 ms. A station keying lifts a few.
+        ph = self.p_hist
+        if len(ph) >= 5:
+            prev = np.min(np.array(ph[:-1]), axis=0)
+            jumped = (ph[-1] > self.nb_k * prev) & self.passband
+            jump = jumped.sum() >= 0.6 * max(1, self.passband.sum())
+        else:
+            jump = False
+    else:
+        jump = len(ir) > 5 and ir[-1] > self.nb_k * min(ir[-5:-1]) and ir[-1] > self.nb_k / 2 * self.base
     if not hasattr(self, 'jump_ring'): self.jump_ring = []; self.jump_frames = []
     self.jump_ring = (self.jump_ring + [jump])[-int(1.6 / DT):]
     if jump and (not self.jump_frames or self.frames - self.jump_frames[-1] > 10):

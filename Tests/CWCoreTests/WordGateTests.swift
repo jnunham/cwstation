@@ -21,12 +21,14 @@ final class WordGateTests: XCTestCase {
     func testKnownWordsNeedOnlyModerateSignal() {
         XCTAssertEqual(run("CQ", snr: 8), "CQ ")
         XCTAssertEqual(run("W1AW", snr: 8), "W1AW ")
-        XCTAssertEqual(run("CQ", snr: 5), "", "too weak")
+        XCTAssertEqual(run("CQ", snr: 3), "", "too weak")
+        XCTAssertEqual(run("?", snr: 6), "? ", "a lone ? is a contest repeat request")
     }
 
     func testNoiseLikeWordsAreHidden() {
         XCTAssertEqual(run("ETE", snr: 12), "")
-        XCTAssertEqual(run("TTIOI", snr: 9), "")
+        XCTAssertEqual(run("TTIOI", snr: 8), "")
+        XCTAssertEqual(run("E", snr: 10), "", "a lone E is what noise decodes as")
         XCTAssertEqual(run("ETE", snr: 20), "ETE ", "a very strong signal is believed")
     }
 
@@ -43,7 +45,7 @@ final class WordGateTests: XCTestCase {
     func testSquelchLevels() {
         XCTAssertEqual(run("ETE", snr: 0, squelch: 0), "ETE ", "squelch off shows everything")
         XCTAssertEqual(run("CQ", snr: 8, squelch: 3), "CQ ")
-        XCTAssertEqual(run("CQ", snr: 8, squelch: 8), "", "high squelch wants a stronger signal")
+        XCTAssertEqual(run("CQ", snr: 7, squelch: 8), "", "high squelch wants a stronger signal")
     }
 
     func testPendingWordReported() {

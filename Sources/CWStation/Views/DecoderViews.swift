@@ -58,10 +58,10 @@ struct DecoderStatusBar: View {
                 Label("Static blanker", systemImage: "bolt.horizontal")
                     .font(.caption).foregroundStyle(.secondary)
                     .help("Static crashes detected: they're being blanked so they don't turn into dits.")
-            } else if st.detector == "robust" {
-                Label("Crowded band mode", systemImage: "shield.lefthalf.filled")
+            } else if st.detector != "sensitive" {
+                Label(st.detector == "sharp" ? "Crowded band mode" : "Levelled mode", systemImage: "shield.lefthalf.filled")
                     .font(.caption).foregroundStyle(.secondary)
-                    .help("A strong nearby signal or a narrow filter was detected, so the decoder is using its interference-resistant detector.")
+                    .help("Three detectors decode in parallel; the one giving the cleanest copy is shown. This one copes with nearby stations and AGC pumping.")
             }
         }
         .font(.callout)

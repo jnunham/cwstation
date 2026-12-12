@@ -8,9 +8,9 @@ public struct DecoderSettings: Equatable, Codable {
     public var pitchHz: Double = 600
     public var autoSpeed = true
     public var manualWPM: Double = 20
-    /// 0 = off (show everything), 3 = default, 10 = only solid copy. Raises both the word-quality bar
-    /// and, above 3, the detector's noise gate.
-    public var squelch: Double = 3
+    /// 0 = off (show everything), 2 = default, 10 = only solid copy. Raises the word-quality bar and,
+    /// above 3, the detectors' noise gate.
+    public var squelch: Double = 2
 
     public init() {}
 
@@ -22,7 +22,7 @@ public struct DecoderSettings: Equatable, Codable {
         pitchHz = try c.decodeIfPresent(Double.self, forKey: .pitchHz) ?? 600
         autoSpeed = try c.decodeIfPresent(Bool.self, forKey: .autoSpeed) ?? true
         manualWPM = try c.decodeIfPresent(Double.self, forKey: .manualWPM) ?? 20
-        squelch = (try? c.decodeIfPresent(Double.self, forKey: .squelch)) ?? 3
+        squelch = (try? c.decodeIfPresent(Double.self, forKey: .squelch)) ?? 2
     }
 }
 
@@ -40,7 +40,7 @@ public struct DecoderStatus: Equatable {
     public var level: Double = 0
     /// Other CW signals currently visible in the passband (Hz).
     public var candidates: [Double] = []
-    /// "sensitive" on an open band, "robust" with a narrow filter or a strong neighbour.
+    /// Which of the three detectors is being shown: "sensitive", "sharp" or "levelled".
     public var detector = "sensitive"
     /// Static crashes detected recently; the noise blanker is working.
     public var staticCrashes = false
@@ -49,44 +49,39 @@ public struct DecoderStatus: Equatable {
 
 // MARK: - Decoder
 
-/// Hands-off streaming CW decoder (8 kHz input). `Tools/decoder_reference.py` is the NumPy model it
-/// mirrors; `Tools/realsim.py` is the receive-chain simulator used to tune it (radio filter, AGC,
-/// neighbouring stations, QSB, drift, weak signals).
+/// Hands-off streaming CW decoder (8 kHz input). Mirrors `Tools/decoder_parallel.py` (with
+/// `decoder_quality.py` and `decoder_reference.py`); `Tools/realsim.py` simulates the FTDX10 receive
+/// chain used to tune it: radio filters down to 50 Hz, AGC, crowded contest bands, QSB, static.
 ///
-/// * A 51-channel filterbank (250–1250 Hz) finds keyed signals and measures the noise floor.
-/// * The decoder anchors on the preferred pitch (the radio's CW pitch): a signal within ±60 Hz is
-///   chosen at once and kept between overs; other signals are used only when nothing is on the pitch.
-/// * The exact tone comes from a 16k-point FFT of the last 1.5 s; the last 1.5 s is replayed on a change.
-/// * Two detectors run on that tone. "Sensitive" (gentle filter, absolute level) is best for weak
-///   signals on an open band. "Robust" (sharp filter, noise-referenced level, key-up debounce)
-///   survives AGC pumping from a strong neighbour and the radio's narrow CW filter. The decoder picks
-///   one from what it sees, switching only at word gaps.
+/// * A 51-channel filterbank (250–1250 Hz) finds keyed signals. Activity is measured against the
+///   median of all channels in the same frame, which stays consistent for any filter width.
+/// * It anchors on the preferred pitch (the radio's CW pitch); the exact tone comes from a 16k FFT.
+/// * Three detectors decode the tone in parallel, each with its own timing and word gate:
+///   sensitive (gentle filter, absolute level: weak signals, narrow filters),
+///   sharp (sharp filter, absolute level: crowded bands),
+///   levelled (sharp filter, noise-referenced: AGC ducking from one strong neighbour, static).
+///   Every finished word is scored on how much it looks like real traffic; the detector with the best
+///   score over the last 8 s is shown, switching only between words.
+/// * Static crashes (most channels jump ≥ 9 dB within 8 ms) are blanked, except behind a narrow
+///   radio filter, which has already confined them.
 public final class CWDecoder {
     public let sampleRate: Double
     public var settings: DecoderSettings { didSet { settingsChanged(from: oldValue) } }
     /// Text that passed the quality gate: a word at a time ("CQ "), or each character when squelch is off.
-    public var onText: ((String) -> Void)? {
-        get { gate.onText }
-        set { gate.onText = newValue }
-    }
+    public var onText: ((String) -> Void)?
     /// The word being decoded right now, before it's judged (show it dimmed); "" when cleared.
-    public var onPending: ((String) -> Void)? {
-        get { gate.onPending }
-        set { gate.onPending = newValue }
-    }
-    private let gate: WordGate
+    public var onPending: ((String) -> Void)?
     public private(set) var status = DecoderStatus()
 
     static let hop = 16
     static let f0 = 250.0, fStep = 20.0, channels = 51
     static let zoneHz = 60.0
+    static let names = ["sensitive", "sharp", "levelled"]
     let dt: Double
 
     private let bank: FilterBank
-    private var paths: [DetectorPath]
-    private var active = 0          // index into paths: 0 sensitive, 1 robust
-    private var wanted = 0
-    private var timing: TimingClassifier
+    private var chains: [DecodeChain] = []
+    private var leader = 0
     private let fine: FineTone
 
     // Audio history for replay and fine tone measurement.
@@ -95,25 +90,23 @@ public final class CWDecoder {
     private var ringCount = 0
     private var samplesInFrame = 0
 
-    // Noise reference.
+    // Noise reference and band shape.
     private var refHist: [Double] = []
     private var refRing: [Double] = []
     private var slow: [Double]
-    private var sig: [Bool]
+    private var passband: [Bool]
     private var narrow = false
-    private var crowded = false
+    private var pHist: [[Double]] = []
 
     // Noise blanker (static crashes).
-    private var instRing: [Double] = []
     private var jumpRing: [Bool] = []
-    private var blankBaseline = 0.0
     private var jumpFrames: [Int] = []
     private var blankLeft = 0
     private var staticActive = false
-    static let blankJump = 8.0        // quiet channels jump ≥ 9 dB within 8 ms
+    static let blankJump = 8.0        // ≥ 9 dB within 8 ms
     static let blankHold = 12         // frames (24 ms)
 
-    // Activity history (10 ms smoothed, noise-referenced dB) per channel.
+    // Activity history (10 ms smoothed, relative to the frame's median channel) per channel.
     private let histLen: Int
     private var hist: [Float]
     private var hp = 0
@@ -139,31 +132,89 @@ public final class CWDecoder {
         self.settings = settings
         dt = Double(Self.hop) / sampleRate
         bank = FilterBank(f0: Self.f0, step: Self.fStep, count: Self.channels, sampleRate: sampleRate)
-        paths = [DetectorPath(robust: false, sampleRate: sampleRate), DetectorPath(robust: true, sampleRate: sampleRate)]
-        timing = TimingClassifier(manualWPM: settings.autoSpeed ? nil : settings.manualWPM)
         fine = FineTone(sampleRate: sampleRate)
         ring = [Float](repeating: 0, count: Int(1.5 * sampleRate))
         slow = [Double](repeating: 0, count: Self.channels)
-        sig = [Bool](repeating: false, count: Self.channels)
+        passband = [Bool](repeating: true, count: Self.channels)
         histLen = Int(2.5 / dt)
         hist = [Float](repeating: 0, count: Self.channels * histLen)
         smBuf = Array(repeating: [Double](repeating: 0, count: Self.channels), count: 5)
         activity = [Double](repeating: 0, count: Self.channels)
         pitch = settings.pitchHz
-        gate = WordGate(squelch: settings.squelch)
         status.pitchHz = pitch
-        applySquelch()
-        wireTiming()
+        makeChains()
     }
 
-    private func wireTiming() {
-        timing.emitChar = { [weak self] ch, snr, terr in self?.character(ch, snr: snr, timingError: terr) }
-        timing.emitSpace = { [weak self] in self?.gate.space() }
+    private func makeChains() {
+        let paths = [DetectorPath(sharp: false, normalise: false, sampleRate: sampleRate),
+                     DetectorPath(sharp: true, normalise: false, sampleRate: sampleRate),
+                     DetectorPath(sharp: true, normalise: true, sampleRate: sampleRate)]
+        chains = paths.enumerated().map { i, p in
+            let c = DecodeChain(index: i, path: p, squelch: settings.squelch,
+                                manualWPM: settings.autoSpeed ? nil : max(5, min(60, settings.manualWPM)))
+            c.onStream = { [weak self] idx, text in      // squelch off: live characters from the shown detector
+                guard let self, idx == self.leader else { return }
+                self.onText?(text)
+            }
+            c.onPending = { [weak self] idx, word in
+                guard let self, idx == self.leader else { return }
+                self.onPending?(word)
+            }
+            c.onWord = { [weak self] idx, raw, accepted in self?.wordFinished(idx, raw: raw, accepted: accepted) }
+            return c
+        }
+        applySquelch()
     }
 
     private func applySquelch() {
-        gate.squelch = settings.squelch
-        for p in paths { p.extraGate = max(0, settings.squelch - 3) * 0.5 }
+        for c in chains {
+            c.gate.squelch = settings.squelch
+            c.path.extraGate = max(0, settings.squelch - 3) * 0.5
+        }
+    }
+
+    // MARK: Voting
+
+    /// Words from the three chains that end within 0.3 s of each other form a slot.
+    private struct Slot { let first: Int; var words: [Int: (raw: String, accepted: String)] }
+    private var slots: [Slot] = []
+    static let slotFrames = 150
+
+    private func wordFinished(_ idx: Int, raw: String, accepted: String) {
+        chooseLeader()
+        guard settings.squelch > 0 else { return }       // squelch off streams characters instead
+        if let i = slots.firstIndex(where: { $0.words[idx] == nil && frames - $0.first <= Self.slotFrames }) {
+            slots[i].words[idx] = (raw, accepted)
+        } else {
+            slots.append(Slot(first: frames, words: [idx: (raw, accepted)]))
+        }
+        resolveSlots(force: false)
+    }
+
+    /// A word two detectors agree on wins (it's almost certainly right); otherwise the leader's version.
+    private func resolveSlots(force: Bool) {
+        while let slot = slots.first {
+            if !force && slot.words.count < chains.count && frames - slot.first <= Self.slotFrames { break }
+            slots.removeFirst()
+            var votes: [String: [Int]] = [:]
+            for (i, w) in slot.words.sorted(by: { $0.key < $1.key }) { votes[w.raw, default: []].append(i) }
+            if let agreed = votes.first(where: { $0.value.count >= 2 }) {
+                let order = agreed.value.contains(leader) ? [leader] + agreed.value : agreed.value
+                if let text = order.compactMap({ slot.words[$0]?.accepted }).first(where: { !$0.isEmpty }) { onText?(text) }
+            } else if let w = slot.words[leader], !w.accepted.isEmpty {
+                onText?(w.accepted)
+            }
+        }
+    }
+
+    /// Show the detector whose recent words look most like real traffic (needs a clear lead to switch).
+    private func chooseLeader() {
+        let scores = chains.map { $0.score(now: frames) }
+        let best = scores.indices.max { scores[$0] < scores[$1] }!
+        if best != leader && scores[best] > scores[leader] + 2 {
+            leader = best
+            onPending?(chains[best].pendingWord)
+        }
     }
 
     // MARK: Control
@@ -185,13 +236,11 @@ public final class CWDecoder {
 
     public func reset() {
         bank.reset()
-        paths.forEach { $0.reset() }
-        timing = TimingClassifier(manualWPM: settings.autoSpeed ? nil : settings.manualWPM)
-        wireTiming()
-        gate.flush()
-        instRing.removeAll(); jumpRing.removeAll(); jumpFrames.removeAll(); blankLeft = 0; staticActive = false
+        flushAll()
+        makeChains()
+        jumpRing.removeAll(); jumpFrames.removeAll(); blankLeft = 0; staticActive = false
         ringPos = 0; ringCount = 0; samplesInFrame = 0
-        refHist.removeAll(); refRing.removeAll()
+        refHist.removeAll(); refRing.removeAll(); pHist.removeAll()
         slow = [Double](repeating: 0, count: Self.channels)
         hp = 0; filled = 0; frames = 0; smPos = 0
         target = nil; tone = nil; seen = [:]; challenger = nil; challengerFrames = 0; inactiveFrames = 0
@@ -207,7 +256,7 @@ public final class CWDecoder {
             ringCount = min(ring.count, ringCount + 1)
             let x = Double(s)
             bank.push(x)
-            if let t = tone { for p in paths { p.push(x, tone: t) } }
+            if let t = tone { for c in chains { c.path.push(x, tone: t) } }
             samplesInFrame += 1
             if samplesInFrame == Self.hop {
                 samplesInFrame = 0
@@ -220,11 +269,12 @@ public final class CWDecoder {
         frames += 1
         let p = bank.takeFrame()
         let ref = noiseReference(p)
-        let jumped = detectStaticCrash()
+        let jumped = detectStaticCrash(p)
 
-        // Activity history.
+        // Activity history, relative to this frame's median channel.
         let K = Self.channels
-        for k in 0..<K { smBuf[smPos][k] = p[k] / ref }
+        let med = median(p) + 1e-30
+        for k in 0..<K { smBuf[smPos][k] = p[k] / med }
         smPos = (smPos + 1) % 5
         for k in 0..<K {
             var s = 0.0
@@ -241,48 +291,33 @@ public final class CWDecoder {
             if jumped { blankLeft = Self.blankHold }
             let blank = blankLeft > 0
             if blankLeft > 0 { blankLeft -= 1 }
-            for (i, path) in paths.enumerated() {
-                let pw = path.takeFrame()
-                path.level(pw, ref: ref, unit: timing.unit, blank: blank) { [unowned self] mark, d, snr in
-                    if i == self.active { self.deliver(mark, d, snr) }
-                }
-            }
-            maybeChangeDetector()
+            for c in chains { c.feed(c.path.takeFrame(), ref: ref, blank: blank) }
         }
+        if frames % 10 == 0 && !slots.isEmpty { resolveSlots(force: false) }
         if frames % 25 == 0 { updateStatus() }
     }
 
-    private func deliver(_ isMark: Bool?, _ d: Double, _ snr: Double?) {
-        if let m = isMark { timing.interval(m, d, snr: snr) } else { timing.gapRunning(d) }
-    }
-
-    /// A static crash lifts the quiet channels by ≥ 9 dB within 8 ms; AGC recovery and CW never do.
-    /// Returns true on the frame a crash starts. Three crashes in 5 s also select the robust detector.
-    private func detectStaticCrash() -> Bool {
-        let inst = refHist.last ?? 0
-        instRing.append(inst)
-        if instRing.count > 800 { instRing.removeFirst(instRing.count - 800) }
-        if frames % 10 == 0 || frames == 1 { blankBaseline = median(Array(instRing.suffix(100))) }
+    /// Static crash: most passband channels jump ≥ 9 dB within 8 ms (a station keying lifts only a few,
+    /// AGC recovery is far slower). Not used behind a narrow radio filter.
+    private func detectStaticCrash(_ p: [Double]) -> Bool {
+        pHist.append(p)
+        if pHist.count > 5 { pHist.removeFirst() }
         var jump = false
-        if instRing.count > 5 {
-            let prev = instRing[(instRing.count - 5)..<(instRing.count - 1)].min() ?? inst
-            jump = inst > Self.blankJump * prev && inst > Self.blankJump / 2 * blankBaseline
+        if !narrow && pHist.count == 5 {
+            var jumpedCount = 0, bandCount = 0
+            for k in 0..<Self.channels where passband[k] {
+                bandCount += 1
+                let prev = min(pHist[0][k], pHist[1][k], pHist[2][k], pHist[3][k])
+                if p[k] > Self.blankJump * prev { jumpedCount += 1 }
+            }
+            jump = Double(jumpedCount) >= 0.6 * Double(max(1, bandCount))
         }
         jumpRing.append(jump)
         if jumpRing.count > 800 { jumpRing.removeFirst(jumpRing.count - 800) }
         if jump && (jumpFrames.last.map { frames - $0 > 10 } ?? true) { jumpFrames.append(frames) }
         jumpFrames.removeAll { frames - $0 >= 2500 }
-        let wasActive = staticActive
         staticActive = jumpFrames.count >= 3
-        if staticActive != wasActive { updateWanted() }
         return jump
-    }
-
-    private func maybeChangeDetector() {
-        guard wanted != active else { return }
-        let cur = paths[active]
-        // only at a word gap or between overs, never inside a character
-        if !cur.keyDown && Double(cur.run) * dt > max(0.3, 5 * timing.unit) { active = wanted }
     }
 
     // MARK: Noise reference
@@ -290,7 +325,7 @@ public final class CWDecoder {
     private func noiseReference(_ p: [Double]) -> Double {
         let K = Self.channels
         if frames == 1 { slow = p } else { for k in 0..<K { slow[k] += 0.002 * (p[k] - slow[k]) } }
-        // Passband noise floor = the level shared by the most channels (3 dB window).
+        // Passband (for the blanker): the level shared by the most channels is the noise floor.
         let ls = slow.map { 10 * log10($0 + 1e-30) }.sorted()
         var bestN = 0, bestLevel = ls[0], j = 0
         for i in 0..<K {
@@ -298,35 +333,21 @@ public final class CWDecoder {
             if i - j + 1 >= bestN { bestN = i - j + 1; bestLevel = median(Array(ls[j...i])) }
         }
         let noise = pow(10, bestLevel / 10)
-        var passband = [Bool](repeating: false, count: K)
-        for k in 0..<K { passband[k] = slow[k] > noise / 2.5; sig[k] = slow[k] > 4 * noise }
-        var quiet = [Double](), inBand = [Double]()
-        for k in 0..<K where passband[k] {
-            inBand.append(p[k])
-            var nearSignal = false
-            for d in -6...6 where k + d >= 0 && k + d < K && sig[k + d] { nearSignal = true; break }
-            if !nearSignal { quiet.append(p[k]) }
-        }
-        let r: Double
-        if quiet.count >= 5 { r = percentile(quiet, 40) }
-        else if inBand.count >= 5 { r = percentile(inBand, 20) }
-        else { r = percentile(p, 20) }
+        for k in 0..<K { passband[k] = slow[k] > noise / 2.5 }
+        // Narrow radio filter: most channels far below the upper quartile (250–500 Hz filters),
+        // or a few channels towering > 40 dB over the rest (50–100 Hz filters).
+        let p75 = percentile(slow, 75), medSlow = median(slow)
+        let near75 = slow.filter { $0 > p75 / 100 }.count
+        narrow = Double(near75) < 0.6 * Double(K) || (slow.max() ?? 0) > 1e4 * medSlow
+        // Reference for the levelled detector: the quietest 10 % of channels this frame. Stays on noise
+        // even with several stations keying, and moves with the AGC.
+        let r = percentile(p, 10)
         refHist.append(r)
         if refHist.count > 10 { refHist.removeFirst() }
         let ref = median(refHist) + 1e-20
         refRing.append(ref)
         if refRing.count > Int(1.6 / dt) { refRing.removeFirst(refRing.count - Int(1.6 / dt)) }
-        narrow = Double(inBand.count) < 0.6 * Double(K)
-        updateWanted()
         return ref
-    }
-
-    private func updateWanted() {
-        if let t = tone {
-            crowded = false
-            for k in 0..<Self.channels where sig[k] && abs(channelHz(k) - t) > 150 { crowded = true; break }
-        }
-        wanted = (narrow || crowded || staticActive) ? 1 : 0
     }
 
     // MARK: Signal selection
@@ -392,27 +413,23 @@ public final class CWDecoder {
         target = k; challenger = nil; challengerFrames = 0; inactiveFrames = 0
         let audio = ringChronological()
         tone = exact ?? (audio.count > 2048 ? fine.measure(audio, near: channelHz(k), span: 45) : channelHz(k))
-        paths.forEach { $0.reset() }
-        gate.flush()
-        timing = TimingClassifier(manualWPM: settings.autoSpeed ? nil : settings.manualWPM)
-        wireTiming()
-        updateWanted()
-        active = wanted
+        flushAll()
+        makeChains()
         replay(audio)
     }
 
     /// Runs the last 1.5 s through fresh detectors so the first characters of the station aren't lost.
     private func replay(_ audio: [Float]) {
         guard let t = tone else { return }
-        var powers: [[Double]] = [[], []]
+        var powers: [[Double]] = Array(repeating: [], count: chains.count)
         var n = 0
         for s in audio {
             let x = Double(s)
-            for p in paths { p.push(x, tone: t) }
+            for c in chains { c.path.push(x, tone: t) }
             n += 1
             if n == Self.hop {
                 n = 0
-                for (i, p) in paths.enumerated() { powers[i].append(p.takeFrame()) }
+                for (i, c) in chains.enumerated() { powers[i].append(c.path.takeFrame()) }
             }
         }
         let count = powers[0].count
@@ -425,34 +442,22 @@ public final class CWDecoder {
             if jumps[f] { hold = Self.blankHold }
             let blank = hold > 0
             if hold > 0 { hold -= 1 }
-            for (i, p) in paths.enumerated() {
-                p.level(powers[i][f], ref: refs[f], unit: timing.unit, blank: blank) { [unowned self] mark, d, snr in
-                    if i == self.active { self.deliver(mark, d, snr) }
-                }
-            }
+            for (i, c) in chains.enumerated() { c.feed(powers[i][f], ref: refs[f], blank: blank) }
         }
         blankLeft = hold
     }
 
-    // MARK: Output and status
-
-    private var recentKnown: [Bool] = []
-
-    private func character(_ ch: String, snr: Double, timingError: Double) {
-        recentKnown.append(ch != "*")
-        if recentKnown.count > 30 { recentKnown.removeFirst() }
-        gate.character(ch, snr: snr, timingError: timingError)
-    }
+    // MARK: Status
 
     private func updateStatus() {
-        let p = paths[active]
+        let c = chains[leader], p = c.path
         status.toneHz = tone
         status.pitchHz = pitch
-        status.wpm = timing.dot.map { 1.2 / $0 }
+        status.wpm = c.timing.dot.map { 1.2 / $0 }
         status.snrDB = max(0, p.hi - p.lo)
         status.keyDown = p.keyDown
         status.level = max(0, min(1, (p.lastLevel - p.lo) / 30))
-        status.detector = active == 1 ? "robust" : "sensitive"
+        status.detector = Self.names[leader]
         status.candidates = stableCandidates.map(channelHz)
         status.staticCrashes = staticActive
         let silent = Double(p.sinceMark) * dt
@@ -460,23 +465,28 @@ public final class CWDecoder {
             status.confidence = max(0, status.confidence - 0.02)
         } else {
             let snr = max(0, min(1, (status.snrDB - 6) / 14))
-            let fit = max(0, 1 - timing.fit)
-            let known = recentKnown.isEmpty ? 0.5 : Double(recentKnown.filter { $0 }.count) / Double(recentKnown.count)
-            status.confidence += 0.2 * ((0.4 * snr + 0.4 * fit + 0.2 * known) - status.confidence)
+            let fit = max(0, 1 - c.timing.fit)
+            let quality = max(0, min(1, (c.score(now: frames) + 4) / 20))
+            status.confidence += 0.2 * ((0.3 * snr + 0.3 * fit + 0.4 * quality) - status.confidence)
         }
     }
 
     private func settingsChanged(from old: DecoderSettings) {
         if old.pitchHz != settings.pitchHz { pitch = settings.pitchHz; status.pitchHz = pitch }
         if old.autoSpeed != settings.autoSpeed || old.manualWPM != settings.manualWPM {
-            gate.flush()
-            timing = TimingClassifier(manualWPM: settings.autoSpeed ? nil : max(5, min(60, settings.manualWPM)))
-            wireTiming()
+            flushAll()
+            makeChains()
         }
         if old.squelch != settings.squelch {
-            if settings.squelch <= 0 { gate.flush() }
+            if settings.squelch <= 0 { chains.forEach { $0.gate.flush() } }
             applySquelch()
         }
+    }
+
+    /// Finish every pending word and show the result (before a change of station or settings).
+    private func flushAll() {
+        chains.forEach { $0.flush() }
+        resolveSlots(force: true)
     }
 
     // MARK: Helpers
@@ -487,6 +497,94 @@ public final class CWDecoder {
     private func ringChronological() -> [Float] {
         if ringCount < ring.count { return Array(ring[0..<ringCount]) }
         return Array(ring[ringPos...] + ring[..<ringPos])
+    }
+}
+
+/// One detector's full decoding chain: detector → timing → word gate, plus a record of how much its
+/// recent words look like real traffic.
+final class DecodeChain {
+    let index: Int
+    let path: DetectorPath
+    let gate: WordGate
+    let timing: TimingClassifier
+    /// Characters as decoded, when squelch is off.
+    var onStream: ((Int, String) -> Void)?
+    var onPending: ((Int, String) -> Void)?
+    /// A finished word: (chain, raw word, text the gate accepted or "").
+    var onWord: ((Int, String, String) -> Void)?
+    private(set) var pendingWord = ""
+    private var acceptedBuffer = ""
+    private var word: [(ch: String, terr: Double)] = []
+    private var history: [(frame: Int, score: Double)] = []
+    private var frame = 0
+
+    init(index: Int, path: DetectorPath, squelch: Double, manualWPM: Double?) {
+        self.index = index
+        self.path = path
+        gate = WordGate(squelch: squelch)
+        timing = TimingClassifier(manualWPM: manualWPM)
+        gate.onText = { [weak self] t in
+            guard let self else { return }
+            if self.gate.squelch <= 0 { self.onStream?(self.index, t) } else { self.acceptedBuffer += t }
+        }
+        gate.onPending = { [weak self] w in
+            guard let self else { return }
+            self.pendingWord = w
+            self.onPending?(self.index, w)
+        }
+        timing.emitChar = { [weak self] ch, snr, terr in
+            guard let self else { return }
+            self.word.append((ch, terr))
+            self.gate.character(ch, snr: snr, timingError: terr)
+        }
+        timing.emitSpace = { [weak self] in self?.wordEnded() }
+    }
+
+    func feed(_ pw: Double, ref: Double, blank: Bool) {
+        frame += 1
+        path.level(pw, ref: ref, unit: timing.unit, blank: blank) { [unowned self] mark, d, snr in
+            if let m = mark { self.timing.interval(m, d, snr: snr) } else { self.timing.gapRunning(d) }
+        }
+    }
+
+    private func wordEnded() {
+        guard !word.isEmpty else { gate.space(); return }
+        let w = word.map(\.ch).joined()
+        let terr = word.map(\.terr).reduce(0, +) / Double(word.count)
+        history.append((frame, Self.score(w, timingError: terr)))
+        history.removeAll { frame - $0.frame >= 4000 }
+        word.removeAll()
+        acceptedBuffer = ""
+        gate.space()
+        let accepted = acceptedBuffer
+        acceptedBuffer = ""
+        onWord?(index, w, accepted)
+    }
+
+    func flush() {
+        if !word.isEmpty { wordEnded() } else { gate.flush() }
+    }
+
+    /// Sum of word scores over the last 8 s.
+    func score(now: Int) -> Double {
+        history.filter { frame - $0.frame < 4000 }.reduce(0) { $0 + $1.score }
+    }
+
+    /// Words that look like real traffic score positive; fragments and unknowns cost, so garbage can't
+    /// add up to a high score.
+    static func score(_ w: String, timingError: Double) -> Double {
+        let unknown = Double(w.filter { $0 == "*" }.count)
+        var s: Double
+        if WordGate.isPlausible(w) && unknown == 0 {
+            s = 3 + 0.3 * Double(min(w.count, 6))
+        } else if w.count <= 2 && w.allSatisfy({ WordGate.noisy.contains($0) }) {
+            s = -2
+        } else {
+            s = -1
+        }
+        s -= 2 * unknown
+        if timingError > 0.35 { s -= 1 }
+        return s
     }
 }
 
@@ -594,7 +692,10 @@ final class FilterBank {
 
 /// One detector at the target tone: filter, level tracker, noise gate. Port of `Path` in the reference.
 final class DetectorPath {
-    let robust: Bool
+    /// Sharp 70 Hz Butterworth + key-up debounce (else two gentle one-poles, 100 Hz).
+    let sharp: Bool
+    /// Divide by the noise reference (cancels AGC ducking and static); else absolute level.
+    let normalise: Bool
     private let f1: Biquad, f2: Biquad
     private let alpha: Double
     private var phase = 0.0
@@ -618,8 +719,9 @@ final class DetectorPath {
     private var snrAcc = 0.0
     private var snrN = 0
 
-    init(robust: Bool, sampleRate: Double) {
-        self.robust = robust
+    init(sharp: Bool, normalise: Bool, sampleRate: Double) {
+        self.sharp = sharp
+        self.normalise = normalise
         let bq = Biquad.butterworth4(fc: 35, fs: sampleRate)       // 70 Hz detector
         f1 = bq.0; f2 = bq.1
         alpha = 1 - exp(-2 * Double.pi * 50 / sampleRate)          // two one-poles at 50 Hz (100 Hz)
@@ -635,7 +737,7 @@ final class DetectorPath {
         phase += 2 * Double.pi * tone / 8000
         if phase > Double.pi { phase -= 2 * Double.pi }
         var xr = x * cos(phase), xi = -x * sin(phase)
-        if robust {
+        if sharp {
             let a = f1, b = f2
             let yr = a.b0 * xr + s[0], yi = a.b0 * xi + s[1]
             s[0] = a.b1 * xr - a.a1 * yr + s[2]; s[1] = a.b1 * xi - a.a1 * yi + s[3]
@@ -685,7 +787,7 @@ final class DetectorPath {
 
     private func step(_ pw: Double, ref: Double, unit u: Double, sink: (Bool?, Double) -> Void) {
         let dt = 16.0 / 8000
-        let z = 10 * log10((robust ? pw / ref : pw) + 1e-20)
+        let z = 10 * log10((normalise ? pw / ref : pw) + 1e-20)
         let k = max(1, Int((min(0.012, max(0.002, 0.25 * u)) / dt).rounded()))
         lsm.append(pow(10, z / 10))
         if lsm.count > k { lsm.removeFirst(lsm.count - k) }
@@ -722,7 +824,7 @@ final class DetectorPath {
         hi = max(hi, lo + 3)
         if keyDown && !on && Double(run) * dt > 0.012 { hi += 0.5 * (markPeak - hi) }
         if !on { markPeak = -999 }
-        if robust && keyDown && !on {
+        if sharp && keyDown && !on {
             // Debounce key-up: a dip shorter than 0.3 dit (AGC reacting to a neighbour) isn't a gap.
             let hold = max(2, Int(0.3 * u / dt))
             offRun += 1

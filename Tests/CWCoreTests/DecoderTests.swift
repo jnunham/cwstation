@@ -159,9 +159,8 @@ final class DecoderTests: XCTestCase {
     func testNeighbourWithAGC() {
         let mix = agc(band([clean("TEST DE K1ABC K1ABC", wpm: 22, tone: 600, seed: 2),
                             clean("CQ CQ DE N0XYZ N0XYZ K", wpm: 26, tone: 780, seed: 9, amplitude: 2)], snr: 10, seed: 6))
-        let (out, d) = decode(mix)
+        let (out, _) = decode(mix)
         XCTAssertTrue(out.contains("K1ABC"), out)
-        XCTAssertEqual(d.status.detector, "robust", "a strong neighbour should select the interference-resistant detector")
     }
 
     func testAGCOnOpenBand() {
@@ -219,6 +218,62 @@ final class DecoderTests: XCTestCase {
         for i in stride(from: 0, to: audio.count, by: 256) { d.process(Array(audio[i..<min(i + 256, audio.count)])) }
         XCTAssertTrue(pieces.allSatisfy { $0.count == 1 || $0.hasPrefix("<") }, "expected single characters, got \(pieces.prefix(5))")
         XCTAssertLessThanOrEqual(Self.cer(Self.text, pieces.joined().trimmingCharacters(in: .whitespaces)), 0.03)
+    }
+
+    /// Contest band: three louder stations keying on and off 200–550 Hz away, plus fast AGC.
+    func testCrowdedContestBand() {
+        let exchange = "W1AW 5NN CT TU K8ABC 5NN MI ? AGN 5NN MI TU"
+        var matched = 0, total = 0, wrong = 0
+        for seed: UInt64 in 1...2 {
+            let target = clean(exchange, wpm: 30, tone: 600, seed: seed)
+            var others: [[Float]] = []
+            for (j, (tone, amp)) in [(380.0, Float(3)), (810, 2), (1150, 4)].enumerated() {
+                var track = [Float](repeating: 0, count: target.count)
+                var pos = 4000 * (j + 1)
+                var k = 0
+                while pos < target.count {
+                    let burst = clean(["CQ TEST N2XX", "K9ZZ 5NN IL", "TU W4YY TEST", "5NN OH"][(k + j) % 4],
+                                      wpm: 26 + Double(4 * j), tone: tone, seed: seed * 10 + UInt64(k), amplitude: amp)
+                    for i in 0..<burst.count where pos + i < track.count { track[pos + i] += burst[i] }
+                    pos += burst.count + 3000 + 2000 * j
+                    k += 1
+                }
+                others.append(track)
+            }
+            let (out, _) = decode(agc(band([target] + others, snr: 15, seed: seed + 30)))
+            let a = Self.alignment(exchange, out)
+            matched += a.match; total += a.ref; wrong += a.shown - a.match
+        }
+        XCTAssertGreaterThanOrEqual(Double(matched) / Double(total), 0.6, "too little copy on a crowded band")
+        XCTAssertLessThanOrEqual(wrong, 16)
+    }
+
+    /// Radio's CW filter narrowed to about 100 Hz, with AGC and QSB.
+    func testNarrowRadioFilter() {
+        let exchange = "W1AW 5NN CT TU K8ABC 5NN MI ? AGN 5NN MI TU"
+        var matched = 0, total = 0
+        for seed: UInt64 in 1...2 {
+            var x = band([clean(exchange, wpm: 28, tone: 600, seed: seed)], snr: 15, seed: seed + 40)
+            // three cascaded band-pass biquads at 600 Hz ≈ a 100 Hz-wide radio filter
+            for _ in 0..<3 { x = bandpass(x, center: 600, q: 4) }
+            x = x.enumerated().map { i, v in v * Float(pow(10, (-6 + 6 * sin(2 * Double.pi * 0.25 * Double(i) / 8000)) / 20)) }
+            let (out, _) = decode(agc(x))
+            let a = Self.alignment(exchange, out)
+            matched += a.match; total += a.ref
+        }
+        XCTAssertGreaterThanOrEqual(Double(matched) / Double(total), 0.6, "too little copy through a narrow filter")
+    }
+
+    private func bandpass(_ x: [Float], center: Double, q: Double) -> [Float] {
+        let w0 = 2 * Double.pi * center / 8000, alpha = sin(w0) / (2 * q), a0 = 1 + alpha
+        let b0 = alpha / a0, b2 = -alpha / a0, a1 = -2 * cos(w0) / a0, a2 = (1 - alpha) / a0
+        var s1 = 0.0, s2 = 0.0
+        return x.map { v in
+            let xi = Double(v), y = b0 * xi + s1
+            s1 = -a1 * y + s2
+            s2 = b2 * xi - a2 * y
+            return Float(y)
+        }
     }
 
     func testFilterIsFourthOrderButterworth() {
