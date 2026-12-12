@@ -773,7 +773,9 @@ final class DetectorPath {
             return
         }
         withoutActuallyEscaping(sink) { out in
-            let emit: (Bool?, Double) -> Void = { mark, d in
+            let emit: (Bool?, Double) -> Void = { mark, raw in
+                // The sharp filter shortens marks and lengthens gaps by about 4 ms; undo that.
+                let d = self.sharp ? (mark == true ? raw + 0.004 : max(0, raw - 0.004)) : raw
                 if mark == true {
                     let snr = self.snrN > 0 ? self.snrAcc / Double(self.snrN) : 0
                     self.snrAcc = 0; self.snrN = 0

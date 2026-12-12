@@ -95,6 +95,8 @@ class Path4(Path):
 
     def _wrap(self, sink):
         def w(is_mark, d):
+            if self.robust:      # the sharp filter shortens marks / lengthens gaps by ~4 ms
+                d = d + 0.004 if is_mark is True else max(0.0, d - 0.004)
             if is_mark is True:
                 snr = self.snr_acc / self.snr_n if self.snr_n else 0.0
                 self.snr_acc = 0.0; self.snr_n = 0
