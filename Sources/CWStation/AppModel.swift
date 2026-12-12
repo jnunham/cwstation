@@ -18,6 +18,31 @@ struct AppSettings: Codable, Equatable {
     var station = MacroContext()
     var macros = MacroExpander.defaults
 
+    init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case catPortPath, keyingPortPath, keyingSignal, demoRadio, audioDeviceUID, decoder, timing
+        case syncRadioSpeed, liveTyping, station, macros
+    }
+
+    /// Every field is optional on load, so settings saved by an older or newer version never wipe
+    /// your callsign and macros.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings()
+        catPortPath = try? c.decodeIfPresent(String.self, forKey: .catPortPath)
+        keyingPortPath = try? c.decodeIfPresent(String.self, forKey: .keyingPortPath)
+        keyingSignal = (try? c.decodeIfPresent(KeyingSignal.self, forKey: .keyingSignal)) ?? d.keyingSignal
+        demoRadio = (try? c.decodeIfPresent(Bool.self, forKey: .demoRadio)) ?? d.demoRadio
+        audioDeviceUID = try? c.decodeIfPresent(String.self, forKey: .audioDeviceUID)
+        self.decoder = (try? c.decodeIfPresent(DecoderSettings.self, forKey: .decoder)) ?? d.decoder
+        timing = (try? c.decodeIfPresent(SendTiming.self, forKey: .timing)) ?? d.timing
+        syncRadioSpeed = (try? c.decodeIfPresent(Bool.self, forKey: .syncRadioSpeed)) ?? d.syncRadioSpeed
+        liveTyping = (try? c.decodeIfPresent(Bool.self, forKey: .liveTyping)) ?? d.liveTyping
+        station = (try? c.decodeIfPresent(MacroContext.self, forKey: .station)) ?? d.station
+        macros = (try? c.decodeIfPresent([Macro].self, forKey: .macros)) ?? d.macros
+    }
+
     static let key = "CWStation.settings.v1"
     static func load() -> AppSettings {
         guard let d = UserDefaults.standard.data(forKey: key),
@@ -54,6 +79,9 @@ final class AppModel: ObservableObject {
     // Receive
     @Published var decodedText = ""
     @Published var decoderStatus = DecoderStatus()
+    /// True while the decoder is anchored to the radio's CW pitch; false after a click on the waterfall.
+    @Published var pitchFromRadio = true
+    private var clickFrequencyHz: Int?
     @Published var audioError: String?
     @Published var audioDevices: [AudioDevice] = []
     @Published var ports: [SerialPortInfo] = []
@@ -153,7 +181,13 @@ final class AppModel: ObservableObject {
     }
 
     private func radioChanged(_ r: RadioState) {
+        let old = radio
         radio = r
+        // The decoder looks first at the radio's CW pitch. A click overrides that until you retune.
+        if let pitch = r.cwPitchHz {
+            let retuned = clickFrequencyHz.flatMap { f in r.frequencyHz.map { abs($0 - f) > 150 } } ?? false
+            if pitch != old.cwPitchHz || (!pitchFromRadio && retuned) { followRadioPitch(Double(pitch)) }
+        }
         // Operator turned the radio's speed knob: follow it.
         if settings.syncRadioSpeed, let ks = r.keyerWPM, ks != lastRadioKS {
             let first = lastRadioKS == nil
@@ -313,10 +347,21 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Click on the waterfall: decode that signal now.
     func selectTone(_ hz: Double) {
         dsp.async { self.decoder.select(toneHz: hz) }
-        settings.decoder.autoTone = false
-        settings.decoder.toneHz = hz
+        pitchFromRadio = false
+        clickFrequencyHz = radio.frequencyHz
+        settings.decoder.pitchHz = hz
+    }
+
+    /// Go back to decoding at the radio's CW pitch.
+    func followRadioPitch(_ hz: Double? = nil) {
+        let pitch = hz ?? radio.cwPitchHz.map(Double.init) ?? 600
+        dsp.async { self.decoder.setPreferredPitch(pitch) }
+        pitchFromRadio = true
+        clickFrequencyHz = nil
+        settings.decoder.pitchHz = pitch
     }
 
     func clearDecoded() { decodedText = "" }

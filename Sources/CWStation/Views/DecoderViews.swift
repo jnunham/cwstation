@@ -13,42 +13,55 @@ struct DecoderStatusBar: View {
 
             Divider().frame(height: 18)
 
-            Toggle("Auto tone", isOn: $model.settings.decoder.autoTone).toggleStyle(.checkbox)
-            HStack(spacing: 4) {
-                TextField("Tone", value: $model.settings.decoder.toneHz, format: .number.precision(.fractionLength(0)))
-                    .frame(width: 52).textFieldStyle(.roundedBorder)
-                    .disabled(model.settings.decoder.autoTone)
-                Text(st.toneHz.map { "\(Int($0)) Hz" } ?? "Hz").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            // Where the decoder is listening, and why.
+            HStack(spacing: 6) {
+                Image(systemName: st.toneHz == nil ? "waveform.badge.magnifyingglass" : "waveform")
+                    .foregroundStyle(.secondary)
+                if let t = st.toneHz {
+                    Text("\(Int(t.rounded())) Hz").font(.callout.monospacedDigit())
+                } else {
+                    Text("Listening…").font(.callout).foregroundStyle(.secondary)
+                }
+                Text(model.pitchFromRadio ? "radio pitch \(Int(st.pitchHz)) Hz" : "your pick")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !model.pitchFromRadio {
+                    Button("Back to radio pitch") { model.followRadioPitch() }
+                        .buttonStyle(.borderless).font(.caption)
+                }
             }
+            .help("The decoder finds CW on the radio's pitch automatically. Click another trace on the waterfall to decode it instead.")
 
             Divider().frame(height: 18)
 
-            Toggle("Auto WPM", isOn: $model.settings.decoder.autoSpeed).toggleStyle(.checkbox)
-            if model.settings.decoder.autoSpeed {
-                Text(st.wpm.map { String(format: "%.0f WPM", $0) } ?? "— WPM").font(.callout.monospacedDigit()).frame(width: 64, alignment: .leading)
-            } else {
-                Stepper(value: $model.settings.decoder.manualWPM, in: 5...60, step: 1) {
-                    Text("\(Int(model.settings.decoder.manualWPM)) WPM").font(.callout.monospacedDigit())
+            // Speed: automatic unless the operator fixes it.
+            Menu {
+                Toggle("Automatic", isOn: $model.settings.decoder.autoSpeed)
+                if !model.settings.decoder.autoSpeed {
+                    Picker("Fixed speed", selection: $model.settings.decoder.manualWPM) {
+                        ForEach([10.0, 13, 15, 18, 20, 22, 25, 28, 30, 35, 40], id: \.self) { Text("\(Int($0)) WPM").tag($0) }
+                    }
                 }
+            } label: {
+                Text(speedText(st)).font(.callout.monospacedDigit())
             }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Sending speed is detected automatically. Use this menu only to force a fixed speed.")
 
-            Divider().frame(height: 18)
-
-            HStack(spacing: 4) {
-                Text("BW").font(.caption).foregroundStyle(.secondary)
-                Picker("Bandwidth", selection: $model.settings.decoder.bandwidthHz) {
-                    ForEach([50.0, 75, 100, 150, 250], id: \.self) { Text("\(Int($0)) Hz").tag($0) }
-                }
-                .labelsHidden().frame(width: 80)
-            }
-            HStack(spacing: 4) {
-                Text("Squelch").font(.caption).foregroundStyle(.secondary)
-                Slider(value: $model.settings.decoder.squelchDB, in: -3...12).frame(width: 80)
-            }
-            .help("Raise if noise prints random letters; lower to dig out weak signals")
             Spacer()
+
+            if st.detector == "robust" {
+                Label("Crowded band mode", systemImage: "shield.lefthalf.filled")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help("A strong nearby signal or a narrow filter was detected, so the decoder is using its interference-resistant detector.")
+            }
         }
         .font(.callout)
+    }
+
+    private func speedText(_ st: DecoderStatus) -> String {
+        if !model.settings.decoder.autoSpeed { return "\(Int(model.settings.decoder.manualWPM)) WPM (fixed)" }
+        return st.wpm.map { String(format: "%.0f WPM", $0) } ?? "— WPM"
     }
 }
 

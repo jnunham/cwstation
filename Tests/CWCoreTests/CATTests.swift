@@ -15,6 +15,8 @@ final class YaesuCATParserTests: XCTestCase {
         XCTAssertEqual(YaesuCAT.parse("KS025"), .keySpeed(25))
         XCTAssertEqual(YaesuCAT.parse("BI1"), .breakIn(true))
         XCTAssertEqual(YaesuCAT.parse("ID0761"), .identification("0761"))
+        XCTAssertEqual(YaesuCAT.parse("KP30"), .cwPitch(600))
+        XCTAssertEqual(YaesuCAT.parse("KP75"), .cwPitch(1050))
         XCTAssertEqual(YaesuCAT.parse("?"), .rejected)
         XCTAssertEqual(YaesuCAT.parse("IF001014062500+000000300000"), .information(frequencyHz: 14_062_500, modeCode: "3"))
     }
@@ -67,7 +69,7 @@ final class CATControllerTests: XCTestCase {
         let c = makeController(sim)
         c.connect()
         XCTAssertTrue(wait(for: c) { s, r in
-            if case .connected = s { return r.frequencyHz == 7_030_000 && r.mode == .cw && r.keyerWPM == 22 }
+            if case .connected = s { return r.frequencyHz == 7_030_000 && r.mode == .cw && r.keyerWPM == 22 && r.cwPitchHz == 600 }
             return false
         })
         XCTAssertTrue(sim.received.contains("AI0;"))

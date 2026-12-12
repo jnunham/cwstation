@@ -15,6 +15,8 @@ public struct RadioState: Equatable {
     public var transmitting: Bool?
     public var keyerWPM: Int?
     public var breakIn: Bool?
+    /// CW pitch (sidetone / receive offset) in Hz, from KP.
+    public var cwPitchHz: Int?
     public init() {}
 }
 
@@ -41,6 +43,7 @@ public enum CATAnswer: Equatable {
     case transmit(Int)          // 0 = RX, 1 = CAT TX, 2 = radio TX
     case keySpeed(Int)
     case breakIn(Bool)
+    case cwPitch(Int)           // Hz
     case identification(String)
     case information(frequencyHz: Int, modeCode: String)
     case rejected               // "?;" — command not accepted
@@ -54,6 +57,7 @@ public enum CATAnswer: Equatable {
         case .transmit: return "TX"
         case .keySpeed: return "KS"
         case .breakIn: return "BI"
+        case .cwPitch: return "KP"
         case .identification: return "ID"
         case .information: return "IF"
         case .rejected: return nil
@@ -71,6 +75,8 @@ public enum YaesuCAT {
     public static let readTransmit = "TX;"
     public static let readKeySpeed = "KS;"
     public static let readBreakIn = "BI;"
+    /// CW pitch: answer KP00…KP75 = 300…1050 Hz in 10 Hz steps.
+    public static let readPitch = "KP;"
     public static let readInformation = "IF;"
     public static let autoInformationOff = "AI0;"
 
@@ -102,6 +108,8 @@ public enum YaesuCAT {
             if body.count == 3, let v = Int(body) { return .keySpeed(v) }
         case "BI":
             if body == "0" || body == "1" { return .breakIn(body == "1") }
+        case "KP":
+            if body.count == 2, let v = Int(body), (0...75).contains(v) { return .cwPitch(300 + 10 * v) }
         case "ID":
             if !body.isEmpty { return .identification(body) }
         case "IF":

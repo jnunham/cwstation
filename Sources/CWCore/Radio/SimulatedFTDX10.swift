@@ -10,6 +10,7 @@ public final class SimulatedFTDX10: ByteTransport {
     public var modeCode = "3"
     public var keySpeed = 22
     public var breakIn = true
+    public var pitchCode = 30          // 600 Hz
     public var transmitting = false
     public var identification = "0761"
     /// When true the radio ignores everything, like a radio that has been switched off.
@@ -83,6 +84,7 @@ public final class SimulatedFTDX10: ByteTransport {
             keySpeed = v; return nil
         case ("BI", ""): return breakIn ? "BI1;" : "BI0;"
         case ("BI", _): breakIn = body == "1"; return nil
+        case ("KP", ""): return String(format: "KP%02ld;", pitchCode)
         case ("AI", _): return nil
         default: return "?;"
         }

@@ -192,7 +192,7 @@ public final class CATController {
 
     private func startSession() {
         enqueue(Request(command: YaesuCAT.autoInformationOff, expect: nil, completion: nil, isPoll: false))
-        for cmd in [YaesuCAT.readFrequencyA, YaesuCAT.readMode, YaesuCAT.readTransmit, YaesuCAT.readKeySpeed, YaesuCAT.readBreakIn] {
+        for cmd in [YaesuCAT.readFrequencyA, YaesuCAT.readMode, YaesuCAT.readTransmit, YaesuCAT.readKeySpeed, YaesuCAT.readBreakIn, YaesuCAT.readPitch] {
             enqueue(Request(command: cmd, expect: String(cmd.prefix(2)), completion: nil, isPoll: false))
         }
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -207,7 +207,7 @@ public final class CATController {
         pollTick += 1
         var cmds = [YaesuCAT.readFrequencyA, YaesuCAT.readTransmit]
         if pollTick % 2 == 0 { cmds.append(YaesuCAT.readMode) }
-        if pollTick % 6 == 0 { cmds += [YaesuCAT.readKeySpeed, YaesuCAT.readBreakIn] }
+        if pollTick % 6 == 0 { cmds += [YaesuCAT.readKeySpeed, YaesuCAT.readBreakIn, YaesuCAT.readPitch] }
         for c in cmds { enqueue(Request(command: c, expect: String(c.prefix(2)), completion: nil, isPoll: true)) }
     }
 
@@ -361,6 +361,7 @@ public final class CATController {
         case .transmit(let v): r.transmitting = v != 0
         case .keySpeed(let w): r.keyerWPM = w
         case .breakIn(let b): r.breakIn = b
+        case .cwPitch(let hz): r.cwPitchHz = hz
         case .information(let hz, let c): r.frequencyHz = hz; r.mode = profile.mode(fromCode: c)
         default: return
         }

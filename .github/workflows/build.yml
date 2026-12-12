@@ -29,7 +29,8 @@ jobs:
           swift --version
 
       - name: Unit tests
-        run: swift test
+        # Optimised build: the decoder tests push minutes of audio through a 51-channel filterbank.
+        run: swift test -c release -Xswiftc -enable-testing
 
       - name: Build app
         run: |

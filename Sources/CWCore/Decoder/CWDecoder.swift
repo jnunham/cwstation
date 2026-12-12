@@ -1,296 +1,722 @@
+import Accelerate
 import Foundation
 
+// MARK: - Settings and status
+
 public struct DecoderSettings: Equatable, Codable {
-    public var autoTone = true
-    /// Used when `autoTone` is false, or as the initial value after a click on the waterfall.
-    public var toneHz: Double = 600
-    /// Detector bandwidth. Narrower = better weak-signal performance, but slower edges.
-    public var bandwidthHz: Double = 100
+    /// Where to look first: the radio's CW pitch (read over CAT), or wherever the operator clicked.
+    public var pitchHz: Double = 600
     public var autoSpeed = true
     public var manualWPM: Double = 20
-    /// Extra dB the signal must clear above the noise gate. 0 = default sensitivity.
-    public var squelchDB: Double = 0
+
     public init() {}
+
+    enum CodingKeys: String, CodingKey { case pitchHz, autoSpeed, manualWPM }
+
+    /// Tolerant decoding so settings saved by older versions (which had other fields) still load.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pitchHz = try c.decodeIfPresent(Double.self, forKey: .pitchHz) ?? 600
+        autoSpeed = try c.decodeIfPresent(Bool.self, forKey: .autoSpeed) ?? true
+        manualWPM = try c.decodeIfPresent(Double.self, forKey: .manualWPM) ?? 20
+    }
 }
 
 public struct DecoderStatus: Equatable {
+    /// Exact tone being decoded, nil when no signal has been found yet.
     public var toneHz: Double?
+    /// The preferred pitch the decoder is anchored to.
+    public var pitchHz: Double = 600
     public var wpm: Double?
     public var snrDB: Double = 0
     public var keyDown = false
-    /// 0…1. Blends signal-to-noise, how well element timing fits a dit/dah model, and unknown-character rate.
+    /// 0…1: signal-to-noise, timing fit and unknown-character rate combined.
     public var confidence: Double = 0
     /// 0…1 for a level meter.
     public var level: Double = 0
+    /// Other CW signals currently visible in the passband (Hz).
+    public var candidates: [Double] = []
+    /// "sensitive" on an open band, "robust" with a narrow filter or a strong neighbour.
+    public var detector = "sensitive"
     public init() {}
 }
 
-/// Streaming CW decoder.
+// MARK: - Decoder
+
+/// Hands-off streaming CW decoder (8 kHz input). `Tools/decoder_reference.py` is the NumPy model it
+/// mirrors; `Tools/realsim.py` is the receive-chain simulator used to tune it (radio filter, AGC,
+/// neighbouring stations, QSB, drift, weak signals).
 ///
-/// Pipeline (all at 8 kHz):
-/// 1. Tone acquisition: persistent spectral peak (ToneDetector), or the operator's chosen tone.
-/// 2. Quadrature mix to baseband + two cascaded one-pole low-pass filters (bandwidth set by user).
-/// 3. 2 ms power frames, short smoothing (~¼ dit), converted to dB.
-/// 4. Decision-directed level tracking: `lo` (noise), `hi` (mark level, updated element by element so
-///    it follows QSB), and a ~98th-percentile noise gate so noise alone never opens the decoder.
-///    Threshold is the amplitude midpoint with hysteresis (dB-midpoint would stretch marks at high SNR).
-/// 5. Speed: robust grid search for the dit length that best explains the last 20 marks as dits or dahs
-///    (tolerant of glitches and heavy/light weighting). First 6 marks are buffered and replayed once the
-///    speed is known, so the first characters aren't lost.
-/// 6. Classification: mark < 2 dits → dit; gap > 2 dits → end of char; > 5 dits → word space.
-///
-/// `Tools/decoder_reference.py` is the NumPy model this file mirrors; it was used to tune the constants.
+/// * A 51-channel filterbank (250–1250 Hz) finds keyed signals and measures the noise floor.
+/// * The decoder anchors on the preferred pitch (the radio's CW pitch): a signal within ±60 Hz is
+///   chosen at once and kept between overs; other signals are used only when nothing is on the pitch.
+/// * The exact tone comes from a 16k-point FFT of the last 1.5 s; the last 1.5 s is replayed on a change.
+/// * Two detectors run on that tone. "Sensitive" (gentle filter, absolute level) is best for weak
+///   signals on an open band. "Robust" (sharp filter, noise-referenced level, key-up debounce)
+///   survives AGC pumping from a strong neighbour and the radio's narrow CW filter. The decoder picks
+///   one from what it sees, switching only at word gaps.
 public final class CWDecoder {
     public let sampleRate: Double
     public var settings: DecoderSettings { didSet { settingsChanged(from: oldValue) } }
-    /// Receives decoded text as it is produced (characters, " ", "\n").
+    /// Decoded text as it is produced (characters, " ").
     public var onText: ((String) -> Void)?
     public private(set) var status = DecoderStatus()
 
-    // Constants (see reference model).
-    private let hop = 16
-    private let frameDT: Double
-    private static let warmupMarks = 6
-    private static let minMark = 0.012
-    private static let grid: [Double] = (0..<80).map { exp(log(0.02) + (log(0.24) - log(0.02)) * Double($0) / 79) }
+    static let hop = 16
+    static let f0 = 250.0, fStep = 20.0, channels = 51
+    static let zoneHz = 60.0
+    let dt: Double
 
-    // Tone / demodulator state.
-    private let toneDetector: ToneDetector
+    private let bank: FilterBank
+    private var paths: [DetectorPath]
+    private var active = 0          // index into paths: 0 sensitive, 1 robust
+    private var wanted = 0
+    private var timing: TimingClassifier
+    private let fine: FineTone
+
+    // Audio history for replay and fine tone measurement.
+    private var ring: [Float]
+    private var ringPos = 0
+    private var ringCount = 0
+    private var samplesInFrame = 0
+
+    // Noise reference.
+    private var refHist: [Double] = []
+    private var refRing: [Double] = []
+    private var slow: [Double]
+    private var sig: [Bool]
+    private var narrow = false
+    private var crowded = false
+
+    // Activity history (10 ms smoothed, noise-referenced dB) per channel.
+    private let histLen: Int
+    private var hist: [Float]
+    private var hp = 0
+    private var filled = 0
+    private var smBuf: [[Double]]
+    private var smPos = 0
+    private var frames = 0
+    private var activity: [Double]
+
+    // Selection.
+    private var pitch: Double
+    private var target: Int?
     private var tone: Double?
-    private var phase = 0.0
-    private var alpha = 0.0
-    private var i1 = 0.0, q1 = 0.0, i2 = 0.0, q2 = 0.0
-    private var acc = 0.0
-    private var accN = 0
-    private var preBuffer: [Float] = []
-
-    // Level tracking.
-    private var hist: [Double] = []
-    private var recentL: [Double] = []
-    private var lo = 0.0, hi = 0.0, npk = 0.0
-    private var settleFrames = 0
-    private var markPeak = -999.0
-
-    // Timing.
-    private var keyState = false
-    private var run = 0
-    private var sinceMark = 0
-    private var dot: Double?
-    private var marks: [Double] = []
-    private var warm: [(Bool, Double)]? = nil
-    private var symbol = ""
-    private var spaceEmitted = 0
-    private var newlineEmitted = true
-    private var recentChars: [Bool] = []   // true = recognised
-    private var fitCost = 1.0
+    private var seen: [Int: Int] = [:]
+    private var challenger: Int?
+    private var challengerFrames = 0
+    private var inactiveFrames = 0
+    private var stableCandidates: [Int] = []
 
     public init(sampleRate: Double = 8000, settings: DecoderSettings = DecoderSettings()) {
+        precondition(sampleRate == 8000, "CWDecoder expects 8 kHz audio")
         self.sampleRate = sampleRate
         self.settings = settings
-        self.frameDT = Double(hop) / sampleRate
-        self.toneDetector = ToneDetector(sampleRate: sampleRate)
-        configureFilter()
-        if !settings.autoTone { tone = settings.toneHz }
-        if !settings.autoSpeed { dot = 1.2 / settings.manualWPM }
+        dt = Double(Self.hop) / sampleRate
+        bank = FilterBank(f0: Self.f0, step: Self.fStep, count: Self.channels, sampleRate: sampleRate)
+        paths = [DetectorPath(robust: false, sampleRate: sampleRate), DetectorPath(robust: true, sampleRate: sampleRate)]
+        timing = TimingClassifier(manualWPM: settings.autoSpeed ? nil : settings.manualWPM)
+        fine = FineTone(sampleRate: sampleRate)
+        ring = [Float](repeating: 0, count: Int(1.5 * sampleRate))
+        slow = [Double](repeating: 0, count: Self.channels)
+        sig = [Bool](repeating: false, count: Self.channels)
+        histLen = Int(2.5 / dt)
+        hist = [Float](repeating: 0, count: Self.channels * histLen)
+        smBuf = Array(repeating: [Double](repeating: 0, count: Self.channels), count: 5)
+        activity = [Double](repeating: 0, count: Self.channels)
+        pitch = settings.pitchHz
+        status.pitchHz = pitch
+        timing.emit = { [weak self] s in self?.emit(s) }
     }
 
-    // MARK: Public control
+    // MARK: Control
 
-    /// Lock onto a tone chosen by the operator (e.g. a click on the waterfall).
-    /// Switches automatic tone tracking off so the decoder stays on this signal.
-    public func select(toneHz: Double) {
-        var s = settings
-        s.autoTone = false
-        s.toneHz = toneHz
-        settings = s
-        lock(to: toneHz)
+    /// The operator clicked a signal: prefer this pitch and decode there now.
+    public func select(toneHz hz: Double) {
+        pitch = hz
+        settings.pitchHz = hz
+        let k = nearestChannel(hz)
+        switchTo(k, tone: ringCount > 2048 ? fine.measure(ringChronological(), near: hz, span: 25) : hz)
     }
 
-    /// Clears all adaptive state (keeps settings).
+    /// New preferred pitch (e.g. the radio's CW pitch changed). The decoder moves there if a signal is present.
+    public func setPreferredPitch(_ hz: Double) {
+        pitch = hz
+        if settings.pitchHz != hz { settings.pitchHz = hz }
+        status.pitchHz = hz
+    }
+
     public func reset() {
-        tone = settings.autoTone ? nil : settings.toneHz
-        toneDetector.reset()
-        preBuffer.removeAll()
-        resetDemod()
-        resetLevels()
-        dot = settings.autoSpeed ? nil : 1.2 / settings.manualWPM
-        marks.removeAll(); warm = nil; symbol = ""; spaceEmitted = 0
-        recentChars.removeAll(); fitCost = 1
-        status = DecoderStatus()
+        bank.reset()
+        paths.forEach { $0.reset() }
+        timing = TimingClassifier(manualWPM: settings.autoSpeed ? nil : settings.manualWPM)
+        timing.emit = { [weak self] s in self?.emit(s) }
+        ringPos = 0; ringCount = 0; samplesInFrame = 0
+        refHist.removeAll(); refRing.removeAll()
+        slow = [Double](repeating: 0, count: Self.channels)
+        hp = 0; filled = 0; frames = 0; smPos = 0
+        target = nil; tone = nil; seen = [:]; challenger = nil; challengerFrames = 0; inactiveFrames = 0
+        status = DecoderStatus(); status.pitchHz = pitch
     }
 
     // MARK: Processing
 
     public func process(_ samples: [Float]) {
-        if settings.autoTone {
-            let detected = toneDetector.process(samples)
-            if tone == nil {
-                preBuffer.append(contentsOf: samples)
-                let keep = Int(1.5 * sampleRate)
-                if preBuffer.count > keep { preBuffer.removeFirst(preBuffer.count - keep) }
-                guard let d = detected else { return }
-                lock(to: d)
-                let replay = preBuffer
-                preBuffer.removeAll()
-                demodulate(replay)
-                return
-            } else if let d = detected, let t = tone, toneDetector.framesSinceDetection == 0 {
-                if abs(d - t) <= settings.bandwidthHz / 2 {
-                    tone = t + 0.05 * (d - t)                 // gentle AFC
-                } else if Double(sinceMark) * frameDT > 4 {    // quiet for a while and a new signal appeared
-                    lock(to: d)
-                }
-            }
-        }
-        guard tone != nil else { return }
-        demodulate(samples)
-    }
-
-    private func demodulate(_ samples: [Float]) {
-        guard let t = tone else { return }
-        let w = 2 * Double.pi * t / sampleRate
-        let a = alpha
         for s in samples {
-            phase += w
-            if phase > Double.pi { phase -= 2 * Double.pi }
+            ring[ringPos] = s
+            ringPos = (ringPos + 1) % ring.count
+            ringCount = min(ring.count, ringCount + 1)
             let x = Double(s)
-            let i = x * cos(phase), q = -x * sin(phase)
-            i1 += a * (i - i1); q1 += a * (q - q1)
-            i2 += a * (i1 - i2); q2 += a * (q1 - q2)
-            acc += i2 * i2 + q2 * q2
-            accN += 1
-            if accN == hop {
-                frame(acc / Double(hop))
-                acc = 0; accN = 0
+            bank.push(x)
+            if let t = tone { for p in paths { p.push(x, tone: t) } }
+            samplesInFrame += 1
+            if samplesInFrame == Self.hop {
+                samplesInFrame = 0
+                frame()
             }
         }
     }
 
-    private var unit: Double { dot ?? 0.06 }
+    private func frame() {
+        frames += 1
+        let p = bank.takeFrame()
+        let ref = noiseReference(p)
 
-    private func frame(_ p: Double) {
-        let k = max(1, Int((min(0.012, max(0.002, 0.25 * unit)) / frameDT).rounded()))
-        hist.append(p)
-        if hist.count > 64 { hist.removeFirst(hist.count - 64) }
-        let tail = hist.suffix(k)
-        let L = 10 * log10(tail.reduce(0, +) / Double(tail.count) + 1e-12)
-        recentL.append(L)
-        if recentL.count > 5 { recentL.removeFirst() }
-        let Ls = recentL.min() ?? L   // sustained over ~10 ms: ignores noise spikes
-
-        settleFrames += 1
-        if settleFrames <= 50 {        // 100 ms: learn the noise floor, decide nothing
-            lo = settleFrames == 1 ? L : lo + (L - lo) / Double(settleFrames)
-            hi = lo + 3; npk = lo + 6
-            return
+        // Activity history.
+        let K = Self.channels
+        for k in 0..<K { smBuf[smPos][k] = p[k] / ref }
+        smPos = (smPos + 1) % 5
+        for k in 0..<K {
+            var s = 0.0
+            for j in 0..<5 { s += smBuf[j][k] }
+            hist[k * histLen + hp] = Float(10 * log10(s / 5 + 1e-12))
         }
+        hp = (hp + 1) % histLen
+        filled = min(histLen, filled + 1)
 
-        let span = hi - lo
-        let aHi = pow(10, hi / 20), aLo = pow(10, lo / 20), aL = pow(10, L / 20)
-        let mid = aLo + 0.5 * (aHi - aLo), hyst = 0.1 * (aHi - aLo)
-        var on = keyState
-        let gate = npk + settings.squelchDB + (keyState ? 1 : 3)
-        if hi < gate || span < 6 { on = false }
-        else if aL > mid + hyst { on = true }
-        else if aL < mid - hyst { on = false }
+        var replayed = false
+        if frames % 50 == 0 && filled > 400 { replayed = selectSignal() }
 
-        if on {
-            hi += Ls > hi ? 0.3 * (Ls - hi) : 0.02 * (L - hi)
-            sinceMark = 0
-            markPeak = max(markPeak, Ls)
-        } else {
-            lo += 0.02 * (L - lo)
-            npk += Ls > npk ? 0.01 : -0.0002              // ~98th-percentile noise tracker
-            npk = min(max(npk, lo + 3), lo + 10)
-            if Ls > hi { hi += 0.3 * (Ls - hi) }
-            sinceMark += 1
-            if Double(sinceMark) * frameDT > 4 * unit { hi += 0.002 * (npk - hi) }
-        }
-        hi = max(hi, lo + 3)
-        if keyState && !on && Double(run) * frameDT > Self.minMark {
-            hi += 0.5 * (markPeak - hi)                    // follow QSB element by element
-        }
-        if !on { markPeak = -999 }
-
-        if on == keyState {
-            run += 1
-            if !on { checkSpace() }
-        } else {
-            transition(duration: Double(run) * frameDT)
-            keyState = on
-            run = 1
-        }
-        updateStatus(L: L, span: span)
-    }
-
-    // MARK: Timing and classification
-
-    private func transition(duration: Double) {
-        if settings.autoSpeed && (dot == nil || warm != nil) {
-            if warm == nil { warm = [] }
-            if keyState && duration < Self.minMark { return }
-            warm!.append((keyState, duration))
-            if keyState { marks.append(duration) }
-            if marks.count >= Self.warmupMarks {
-                dot = 0.06
-                updateDot(force: true)
-                let events = warm!
-                warm = nil
-                for (isMark, d) in events {
-                    if isMark { classifyMark(d) } else { classifyGap(d) }
+        if tone != nil && !replayed {
+            for (i, path) in paths.enumerated() {
+                let pw = path.takeFrame()
+                path.level(pw, ref: ref, unit: timing.unit) { [unowned self] mark, d in
+                    if i == self.active { self.deliver(mark, d) }
                 }
             }
-            return
+            maybeChangeDetector()
         }
-        guard keyState else { return }      // gaps are handled continuously in checkSpace()
-        if duration < 0.35 * unit { return } // glitch
-        marks.append(duration)
-        if marks.count > 20 { marks.removeFirst(marks.count - 20) }
-        if settings.autoSpeed { updateDot(force: false) }
-        classifyMark(duration)
+        if frames % 25 == 0 { updateStatus() }
     }
 
-    private func classifyMark(_ d: Double) {
-        symbol += d < 2 * unit ? "." : "-"
-        spaceEmitted = 0
+    private func deliver(_ isMark: Bool?, _ d: Double) {
+        if let m = isMark { timing.interval(m, d) } else { timing.gapRunning(d) }
     }
 
-    private func classifyGap(_ gap: Double) {
-        let u = unit
-        if !symbol.isEmpty && gap > 2 * u {
-            let decoded = symbol.count <= 8 ? MorseCode.decode(symbol) : nil
-            emit(decoded ?? "*")
-            recentChars.append(decoded != nil)
-            if recentChars.count > 30 { recentChars.removeFirst() }
-            symbol = ""
-            spaceEmitted = 1
+    private func maybeChangeDetector() {
+        guard wanted != active else { return }
+        let cur = paths[active]
+        // only at a word gap or between overs, never inside a character
+        if !cur.keyDown && Double(cur.run) * dt > max(0.3, 5 * timing.unit) { active = wanted }
+    }
+
+    // MARK: Noise reference
+
+    private func noiseReference(_ p: [Double]) -> Double {
+        let K = Self.channels
+        if frames == 1 { slow = p } else { for k in 0..<K { slow[k] += 0.002 * (p[k] - slow[k]) } }
+        // Passband noise floor = the level shared by the most channels (3 dB window).
+        let ls = slow.map { 10 * log10($0 + 1e-30) }.sorted()
+        var bestN = 0, bestLevel = ls[0], j = 0
+        for i in 0..<K {
+            while ls[j] < ls[i] - 3 { j += 1 }
+            if i - j + 1 >= bestN { bestN = i - j + 1; bestLevel = median(Array(ls[j...i])) }
         }
-        if spaceEmitted == 1 && gap > 5 * u {
-            emit(" ")
-            spaceEmitted = 2
+        let noise = pow(10, bestLevel / 10)
+        var passband = [Bool](repeating: false, count: K)
+        for k in 0..<K { passband[k] = slow[k] > noise / 2.5; sig[k] = slow[k] > 4 * noise }
+        var quiet = [Double](), inBand = [Double]()
+        for k in 0..<K where passband[k] {
+            inBand.append(p[k])
+            var nearSignal = false
+            for d in -6...6 where k + d >= 0 && k + d < K && sig[k + d] { nearSignal = true; break }
+            if !nearSignal { quiet.append(p[k]) }
         }
-        if spaceEmitted == 2 && gap > 4.0 && !newlineEmitted {
-            emit("\n")
-            spaceEmitted = 3
+        let r: Double
+        if quiet.count >= 5 { r = percentile(quiet, 40) }
+        else if inBand.count >= 5 { r = percentile(inBand, 20) }
+        else { r = percentile(p, 20) }
+        refHist.append(r)
+        if refHist.count > 10 { refHist.removeFirst() }
+        let ref = median(refHist) + 1e-20
+        refRing.append(ref)
+        if refRing.count > Int(1.6 / dt) { refRing.removeFirst(refRing.count - Int(1.6 / dt)) }
+        narrow = Double(inBand.count) < 0.6 * Double(K)
+        updateWanted()
+        return ref
+    }
+
+    private func updateWanted() {
+        if let t = tone {
+            crowded = false
+            for k in 0..<Self.channels where sig[k] && abs(channelHz(k) - t) > 150 { crowded = true; break }
+        }
+        wanted = (narrow || crowded) ? 1 : 0
+    }
+
+    // MARK: Signal selection
+
+    /// Returns true if it switched station (and replayed audio).
+    private func selectSignal() -> Bool {
+        let K = Self.channels
+        var col = [Float](repeating: 0, count: filled)
+        for k in 0..<K {
+            for i in 0..<filled { col[i] = hist[k * histLen + i] }
+            col.sort()
+            activity[k] = Double(percentileSorted(col, 90) - percentileSorted(col, 15))
+        }
+        let floor = median(activity)
+        func peak(_ k: Int) -> Bool { activity[k] >= activity[max(0, k - 1)] && activity[k] >= activity[min(K - 1, k + 1)] }
+        func inZone(_ k: Int) -> Bool { abs(channelHz(k) - pitch) <= Self.zoneHz }
+        func strong(_ k: Int) -> Bool {
+            inZone(k) ? activity[k] >= floor + 4 : (activity[k] >= floor + 6.5 && activity[k] >= 9)
+        }
+        let cand = (0..<K).filter { strong($0) && peak($0) }
+        var newSeen: [Int: Int] = [:]
+        for k in cand { newSeen[k] = (seen[k] ?? 0) + 1 }
+        seen = newSeen
+        func stable(_ k: Int) -> Bool { [k - 1, k, k + 1].contains { (seen[$0] ?? 0) >= 3 } }
+        let zone = cand.filter { inZone($0) && stable($0) }
+        let outside = cand.filter { stable($0) && !inZone($0) }
+        stableCandidates = cand.filter(stable)
+
+        var cur = target
+        if var c = cur {
+            for nb in [c - 1, c + 1] where nb >= 0 && nb < K && activity[nb] > activity[c] + 1.5 && peak(nb) {
+                c = nb; target = nb; break
+            }
+            cur = c
+            if frames % 500 == 0, let t = tone, ringCount > 2048 {   // AFC once a second
+                let f = fine.measure(ringChronological(), near: t, span: 25)
+                if abs(f - t) < 25 { tone = t + 0.5 * (f - t) }
+            }
+            inactiveFrames = activity[c] >= floor + 4 ? 0 : inactiveFrames + 50
+        }
+
+        if !zone.isEmpty {
+            let best = zone.max { activity[$0] < activity[$1] }!
+            if cur == nil || !inZone(cur!) { switchTo(best); return true }
+            if abs(best - cur!) > 2 && inactiveFrames > 500 && activity[best] > activity[cur!] + 3 { switchTo(best); return true }
+            return false
+        }
+        if let c = cur, inZone(c), inactiveFrames < 5000 || outside.isEmpty { return false }
+        guard !outside.isEmpty else { return false }
+        let best = outside.max { activity[$0] < activity[$1] }!
+        guard let c = cur else { switchTo(best); return true }
+        if abs(best - c) <= 3 { return false }
+        if inactiveFrames > 750 || activity[best] > activity[c] + 6 {
+            if challenger == best { challengerFrames += 50 } else { challenger = best; challengerFrames = 50 }
+            if challengerFrames >= 300 { switchTo(best); return true }
+        } else {
+            challengerFrames = 0
+        }
+        return false
+    }
+
+    private func switchTo(_ k: Int, tone exact: Double? = nil) {
+        target = k; challenger = nil; challengerFrames = 0; inactiveFrames = 0
+        let audio = ringChronological()
+        tone = exact ?? (audio.count > 2048 ? fine.measure(audio, near: channelHz(k), span: 45) : channelHz(k))
+        paths.forEach { $0.reset() }
+        timing = TimingClassifier(manualWPM: settings.autoSpeed ? nil : settings.manualWPM)
+        timing.emit = { [weak self] s in self?.emit(s) }
+        updateWanted()
+        active = wanted
+        replay(audio)
+    }
+
+    /// Runs the last 1.5 s through fresh detectors so the first characters of the station aren't lost.
+    private func replay(_ audio: [Float]) {
+        guard let t = tone else { return }
+        var powers: [[Double]] = [[], []]
+        var n = 0
+        for s in audio {
+            let x = Double(s)
+            for p in paths { p.push(x, tone: t) }
+            n += 1
+            if n == Self.hop {
+                n = 0
+                for (i, p) in paths.enumerated() { powers[i].append(p.takeFrame()) }
+            }
+        }
+        let count = powers[0].count
+        var refs = Array(refRing.suffix(count))
+        if refs.count < count { refs = Array(repeating: refs.first ?? 1, count: count - refs.count) + refs }
+        for f in 0..<count {
+            for (i, p) in paths.enumerated() {
+                p.level(powers[i][f], ref: refs[f], unit: timing.unit) { [unowned self] mark, d in
+                    if i == self.active { self.deliver(mark, d) }
+                }
+            }
         }
     }
 
-    private func checkSpace() {
-        if dot == nil || warm != nil { return }
-        classifyGap(Double(run) * frameDT)
-    }
+    // MARK: Output and status
+
+    private var recentKnown: [Bool] = []
 
     private func emit(_ s: String) {
-        newlineEmitted = (s == "\n")
+        if s != " " {
+            recentKnown.append(s != "*")
+            if recentKnown.count > 30 { recentKnown.removeFirst() }
+        }
         onText?(s)
     }
 
-    private func updateDot(force: Bool) {
-        let m = marks.filter { $0 >= Self.minMark }
+    private func updateStatus() {
+        let p = paths[active]
+        status.toneHz = tone
+        status.pitchHz = pitch
+        status.wpm = timing.dot.map { 1.2 / $0 }
+        status.snrDB = max(0, p.hi - p.lo)
+        status.keyDown = p.keyDown
+        status.level = max(0, min(1, (p.lastLevel - p.lo) / 30))
+        status.detector = active == 1 ? "robust" : "sensitive"
+        status.candidates = stableCandidates.map(channelHz)
+        let silent = Double(p.sinceMark) * dt
+        if tone == nil || silent > 5 {
+            status.confidence = max(0, status.confidence - 0.02)
+        } else {
+            let snr = max(0, min(1, (status.snrDB - 6) / 14))
+            let fit = max(0, 1 - timing.fit)
+            let known = recentKnown.isEmpty ? 0.5 : Double(recentKnown.filter { $0 }.count) / Double(recentKnown.count)
+            status.confidence += 0.2 * ((0.4 * snr + 0.4 * fit + 0.2 * known) - status.confidence)
+        }
+    }
+
+    private func settingsChanged(from old: DecoderSettings) {
+        if old.pitchHz != settings.pitchHz { pitch = settings.pitchHz; status.pitchHz = pitch }
+        if old.autoSpeed != settings.autoSpeed || old.manualWPM != settings.manualWPM {
+            timing = TimingClassifier(manualWPM: settings.autoSpeed ? nil : max(5, min(60, settings.manualWPM)))
+            timing.emit = { [weak self] s in self?.emit(s) }
+        }
+    }
+
+    // MARK: Helpers
+
+    private func channelHz(_ k: Int) -> Double { Self.f0 + Double(k) * Self.fStep }
+    private func nearestChannel(_ hz: Double) -> Int { max(0, min(Self.channels - 1, Int(((hz - Self.f0) / Self.fStep).rounded()))) }
+
+    private func ringChronological() -> [Float] {
+        if ringCount < ring.count { return Array(ring[0..<ringCount]) }
+        return Array(ring[ringPos...] + ring[..<ringPos])
+    }
+}
+
+// MARK: - Numeric helpers (NumPy-compatible linear interpolation)
+
+func percentile(_ v: [Double], _ q: Double) -> Double {
+    let s = v.sorted()
+    guard !s.isEmpty else { return 0 }
+    let pos = q / 100 * Double(s.count - 1)
+    let i = Int(pos), f = pos - Double(i)
+    return i + 1 < s.count ? s[i] * (1 - f) + s[i + 1] * f : s[i]
+}
+
+func percentileSorted(_ s: [Float], _ q: Float) -> Float {
+    guard !s.isEmpty else { return 0 }
+    let pos = q / 100 * Float(s.count - 1)
+    let i = Int(pos), f = pos - Float(i)
+    return i + 1 < s.count ? s[i] * (1 - f) + s[i + 1] * f : s[i]
+}
+
+func median(_ v: [Double]) -> Double { percentile(v, 50) }
+
+// MARK: - Filters
+
+/// RBJ biquad low-pass. Two in cascade with Q = 0.5412 and 1.3066 form a 4th-order Butterworth
+/// (same as scipy.signal.butter(4, fc), bilinear with pre-warping).
+struct Biquad {
+    var b0 = 0.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0
+
+    static func lowpass(fc: Double, q: Double, fs: Double) -> Biquad {
+        let w0 = 2 * Double.pi * fc / fs, cw = cos(w0), alpha = sin(w0) / (2 * q), a0 = 1 + alpha
+        return Biquad(b0: (1 - cw) / 2 / a0, b1: (1 - cw) / a0, b2: (1 - cw) / 2 / a0, a1: -2 * cw / a0, a2: (1 - alpha) / a0)
+    }
+
+    static func butterworth4(fc: Double, fs: Double) -> (Biquad, Biquad) {
+        (lowpass(fc: fc, q: 0.541_196_100_146_197, fs: fs), lowpass(fc: fc, q: 1.306_562_964_876_376_5, fs: fs))
+    }
+}
+
+/// Complex quadrature channels sharing one 4th-order Butterworth design. Hot loop: unsafe buffers.
+final class FilterBank {
+    let count: Int
+    private let f1: Biquad, f2: Biquad
+    private let stepRe: UnsafeMutablePointer<Double>, stepIm: UnsafeMutablePointer<Double>
+    private let phRe: UnsafeMutablePointer<Double>, phIm: UnsafeMutablePointer<Double>
+    private let st: UnsafeMutablePointer<Double>   // per channel: 8 states (2 biquads × 2 × re/im)
+    private let acc: UnsafeMutablePointer<Double>
+    private var n = 0
+
+    init(f0: Double, step: Double, count: Int, sampleRate: Double) {
+        self.count = count
+        let bq = Biquad.butterworth4(fc: 50, fs: sampleRate)
+        f1 = bq.0; f2 = bq.1
+        stepRe = .allocate(capacity: count); stepIm = .allocate(capacity: count)
+        phRe = .allocate(capacity: count); phIm = .allocate(capacity: count)
+        st = .allocate(capacity: count * 8); acc = .allocate(capacity: count)
+        for k in 0..<count {
+            let w = 2 * Double.pi * (f0 + Double(k) * step) / sampleRate
+            stepRe[k] = cos(w); stepIm[k] = -sin(w)
+        }
+        reset()
+    }
+
+    deinit { [stepRe, stepIm, phRe, phIm, st, acc].forEach { $0.deallocate() } }
+
+    func reset() {
+        for k in 0..<count { phRe[k] = 1; phIm[k] = 0; acc[k] = 0 }
+        st.initialize(repeating: 0, count: count * 8)
+        n = 0
+    }
+
+    @inline(__always) func push(_ x: Double) {
+        let a = f1, b = f2
+        for k in 0..<count {
+            let pr = phRe[k] * stepRe[k] - phIm[k] * stepIm[k]
+            let pi = phRe[k] * stepIm[k] + phIm[k] * stepRe[k]
+            phRe[k] = pr; phIm[k] = pi
+            let s = st + k * 8
+            let xr = x * pr, xi = x * pi
+            let yr = a.b0 * xr + s[0], yi = a.b0 * xi + s[1]
+            s[0] = a.b1 * xr - a.a1 * yr + s[2]; s[1] = a.b1 * xi - a.a1 * yi + s[3]
+            s[2] = a.b2 * xr - a.a2 * yr;        s[3] = a.b2 * xi - a.a2 * yi
+            let zr = b.b0 * yr + s[4], zi = b.b0 * yi + s[5]
+            s[4] = b.b1 * yr - b.a1 * zr + s[6]; s[5] = b.b1 * yi - b.a1 * zi + s[7]
+            s[6] = b.b2 * yr - b.a2 * zr;        s[7] = b.b2 * yi - b.a2 * zi
+            acc[k] += zr * zr + zi * zi
+        }
+        n += 1
+    }
+
+    /// Mean power per channel since the last call; renormalises the phasors.
+    func takeFrame() -> [Double] {
+        var out = [Double](repeating: 0, count: count)
+        let d = Double(max(1, n))
+        for k in 0..<count {
+            out[k] = acc[k] / d
+            acc[k] = 0
+            let m = (phRe[k] * phRe[k] + phIm[k] * phIm[k]).squareRoot()
+            phRe[k] /= m; phIm[k] /= m
+        }
+        n = 0
+        return out
+    }
+}
+
+/// One detector at the target tone: filter, level tracker, noise gate. Port of `Path` in the reference.
+final class DetectorPath {
+    let robust: Bool
+    private let f1: Biquad, f2: Biquad
+    private let alpha: Double
+    private var phase = 0.0
+    private var s = [Double](repeating: 0, count: 8)
+    private var acc = 0.0
+    private var n = 0
+
+    private(set) var lo = 0.0, hi = 0.0
+    private var npk = 0.0
+    private var settle = 0
+    private(set) var keyDown = false
+    private(set) var run = 0
+    private(set) var sinceMark = 0
+    private var markPeak = -999.0
+    private var offRun = 0
+    private var lh: [Double] = []
+    private var lsm: [Double] = []
+    private(set) var lastLevel = 0.0
+
+    init(robust: Bool, sampleRate: Double) {
+        self.robust = robust
+        let bq = Biquad.butterworth4(fc: 35, fs: sampleRate)       // 70 Hz detector
+        f1 = bq.0; f2 = bq.1
+        alpha = 1 - exp(-2 * Double.pi * 50 / sampleRate)          // two one-poles at 50 Hz (100 Hz)
+    }
+
+    func reset() {
+        phase = 0; s = [Double](repeating: 0, count: 8); acc = 0; n = 0
+        lo = 0; hi = 0; npk = 0; settle = 0; keyDown = false; run = 0; sinceMark = 0
+        markPeak = -999; offRun = 0; lh = []; lsm = []
+    }
+
+    @inline(__always) func push(_ x: Double, tone: Double) {
+        phase += 2 * Double.pi * tone / 8000
+        if phase > Double.pi { phase -= 2 * Double.pi }
+        var xr = x * cos(phase), xi = -x * sin(phase)
+        if robust {
+            let a = f1, b = f2
+            let yr = a.b0 * xr + s[0], yi = a.b0 * xi + s[1]
+            s[0] = a.b1 * xr - a.a1 * yr + s[2]; s[1] = a.b1 * xi - a.a1 * yi + s[3]
+            s[2] = a.b2 * xr - a.a2 * yr;        s[3] = a.b2 * xi - a.a2 * yi
+            let zr = b.b0 * yr + s[4], zi = b.b0 * yi + s[5]
+            s[4] = b.b1 * yr - b.a1 * zr + s[6]; s[5] = b.b1 * yi - b.a1 * zi + s[7]
+            s[6] = b.b2 * yr - b.a2 * zr;        s[7] = b.b2 * yi - b.a2 * zi
+            xr = zr; xi = zi
+        } else {
+            s[0] += alpha * (xr - s[0]); s[1] += alpha * (xi - s[1])
+            s[2] += alpha * (s[0] - s[2]); s[3] += alpha * (s[1] - s[3])
+            xr = s[2]; xi = s[3]
+        }
+        acc += xr * xr + xi * xi
+        n += 1
+    }
+
+    func takeFrame() -> Double {
+        let p = acc / Double(max(1, n))
+        acc = 0; n = 0
+        return p
+    }
+
+    /// `sink(true/false, seconds)` for a finished mark/gap, `sink(nil, gapSoFar)` while in a gap.
+    func level(_ pw: Double, ref: Double, unit u: Double, sink: (Bool?, Double) -> Void) {
+        let dt = 16.0 / 8000
+        let z = 10 * log10((robust ? pw / ref : pw) + 1e-20)
+        let k = max(1, Int((min(0.012, max(0.002, 0.25 * u)) / dt).rounded()))
+        lsm.append(pow(10, z / 10))
+        if lsm.count > k { lsm.removeFirst(lsm.count - k) }
+        let L = 10 * log10(lsm.reduce(0, +) / Double(lsm.count))
+        lastLevel = L
+        lh.append(L)
+        if lh.count > 5 { lh.removeFirst() }
+        let ls = lh.min()!
+        settle += 1
+        if settle <= 25 {
+            lo = settle == 1 ? L : lo + (L - lo) / Double(settle)
+            hi = lo + 3; npk = lo + 6
+            return
+        }
+        let span = hi - lo
+        let aHi = pow(10, hi / 20), aLo = pow(10, lo / 20), a = pow(10, L / 20)
+        let mid = aLo + 0.5 * (aHi - aLo), h = 0.1 * (aHi - aLo)
+        var on = keyDown
+        if hi < npk + (keyDown ? 1 : 3) || span < 6 { on = false }
+        else if a > mid + h { on = true }
+        else if a < mid - h { on = false }
+        if on {
+            hi += ls > hi ? 0.3 * (ls - hi) : 0.02 * (L - hi)
+            sinceMark = 0
+            markPeak = max(markPeak, ls)
+        } else {
+            lo += 0.02 * (L - lo)
+            npk += ls > npk ? 0.01 : -0.0002
+            npk = min(max(npk, lo + 3), lo + 10)
+            if ls > hi { hi += 0.3 * (ls - hi) }
+            sinceMark += 1
+            if Double(sinceMark) * dt > 4 * u { hi += 0.002 * (npk - hi) }
+        }
+        hi = max(hi, lo + 3)
+        if keyDown && !on && Double(run) * dt > 0.012 { hi += 0.5 * (markPeak - hi) }
+        if !on { markPeak = -999 }
+        if robust && keyDown && !on {
+            // Debounce key-up: a dip shorter than 0.3 dit (AGC reacting to a neighbour) isn't a gap.
+            let hold = max(2, Int(0.3 * u / dt))
+            offRun += 1
+            if offRun < hold { run += 1; return }
+            sink(true, Double(run + 1 - offRun) * dt)
+            keyDown = false; run = offRun; offRun = 0
+            return
+        }
+        offRun = 0
+        if on == keyDown {
+            run += 1
+            if !on { sink(nil, Double(run) * dt) }
+        } else {
+            sink(keyDown, Double(run) * dt)
+            keyDown = on
+            run = 1
+        }
+    }
+}
+
+/// Mark/space classifier: speed by grid search, dit/dah and gap boundaries adapted to the sender.
+final class TimingClassifier {
+    var emit: ((String) -> Void)?
+    private(set) var dot: Double?
+    private(set) var fit = 1.0
+    private let manual: Bool
+    private var marks: [Double] = []
+    private var gaps: [Double] = []
+    private var warm: [(Bool, Double)]?
+    private var symbol = ""
+    private var spaceEmitted = 2
+    private var markSplit: Double?
+    private var charSplit: Double?
+    private static let grid: [Double] = (0..<80).map { exp(log(0.02) + (log(0.24) - log(0.02)) * Double($0) / 79) }
+
+    init(manualWPM: Double?) {
+        manual = manualWPM != nil
+        dot = manualWPM.map { 1.2 / $0 }
+        warm = manual ? nil : []
+    }
+
+    var unit: Double { dot ?? 0.06 }
+
+    func interval(_ isMark: Bool, _ d: Double) {
+        if warm != nil {
+            if isMark && d < 0.012 { return }
+            warm!.append((isMark, d))
+            if isMark { marks.append(d) } else { gaps.append(d) }
+            if marks.count >= 6 {
+                dot = 0.06
+                update(force: true)
+                let events = warm!
+                warm = nil
+                for (m, x) in events { if m { mark(x) } else { gapRunning(x) } }
+            }
+            return
+        }
+        if isMark {
+            if d < 0.35 * unit { return }
+            marks.append(d)
+            if marks.count > 24 { marks.removeFirst(marks.count - 24) }
+            if !manual { update(force: false) }
+            mark(d)
+        } else {
+            if d < 10 * unit {
+                gaps.append(d)
+                if gaps.count > 30 { gaps.removeFirst(gaps.count - 30) }
+            }
+            gapRunning(d)
+        }
+    }
+
+    private func mark(_ d: Double) {
+        symbol += d < (markSplit ?? 2 * unit) ? "." : "-"
+        spaceEmitted = 0
+    }
+
+    func gapRunning(_ g: Double) {
+        guard warm == nil, dot != nil else { return }
+        let u = unit
+        let cs = charSplit ?? 2 * u
+        if !symbol.isEmpty && g > cs {
+            let decoded = symbol.count <= 8 ? MorseCode.decode(symbol) : nil
+            emit?(decoded ?? "*")
+            symbol = ""
+            spaceEmitted = 1
+        }
+        let ws = charSplit != nil ? min(max(2.4 * cs, 4 * u), 6.5 * u) : 5 * u
+        if spaceEmitted == 1 && g > ws {
+            emit?(" ")
+            spaceEmitted = 2
+        }
+    }
+
+    private func update(force: Bool) {
+        let m = marks.filter { $0 >= 0.012 }
         guard m.count >= 3 else { return }
-        let lm = m.map { log($0) }
-        let prev = log(dot ?? 0.06)
-        let ln3 = log(3.0)
+        let lm = m.map { log($0) }, ln3 = log(3.0)
         var bestCost = Double.infinity, best = 0.06
         for g in Self.grid {
             let lg = log(g)
@@ -299,63 +725,63 @@ public final class CWDecoder {
                 let e = min(abs(l - lg), abs(l - lg - ln3))
                 cost += min(e * e / 0.09, 1)
             }
-            if !force { cost += 0.3 * abs(lg - prev) }
+            if !force, let d = dot { cost += 0.3 * abs(lg - log(d)) }
             if cost < bestCost { bestCost = cost; best = g }
         }
-        fitCost = bestCost / Double(m.count)
+        fit = bestCost / Double(m.count)
         let r = best / (dot ?? best)
         if force || r > 1.4 || r < 0.7 { dot = best } else { dot = 0.7 * dot! + 0.3 * best }
-    }
-
-    // MARK: Status
-
-    private func updateStatus(L: Double, span: Double) {
-        status.toneHz = tone
-        status.wpm = dot.map { 1.2 / $0 }
-        status.snrDB = max(0, span)
-        status.keyDown = keyState
-        status.level = max(0, min(1, (L - lo) / 30))
-        let silentFor = Double(sinceMark) * frameDT
-        if marks.isEmpty || silentFor > 5 {
-            status.confidence = max(0, status.confidence - 0.002)
-        } else {
-            let snrScore = max(0, min(1, (span - 6) / 14))
-            let timingScore = max(0, 1 - fitCost)
-            let known = recentChars.isEmpty ? 0.5 : Double(recentChars.filter { $0 }.count) / Double(recentChars.count)
-            let target = 0.4 * snrScore + 0.4 * timingScore + 0.2 * known
-            status.confidence += 0.02 * (target - status.confidence)
+        dot = min(0.24, max(0.02, dot!))
+        let u = dot!
+        let dits = m.filter { $0 < 2 * u }, dahs = m.filter { $0 >= 2 * u }
+        if dits.count >= 3 && dahs.count >= 3 {
+            markSplit = min(max((median(dits) * median(dahs)).squareRoot(), 1.6 * u), 2.6 * u)
+        }
+        let gs = gaps.filter { $0 >= 0.4 * u }
+        if gs.count >= 8 {
+            let intra = gs.filter { $0 < 2 * u }, inter = gs.filter { $0 >= 2 * u && $0 < 5 * u }
+            if intra.count >= 3 && inter.count >= 2 {
+                charSplit = min(max((median(intra) * median(inter)).squareRoot(), 1.6 * u), 2.6 * u)
+            }
         }
     }
+}
 
-    // MARK: Helpers
+/// Exact carrier frequency from a 16384-point FFT (0.49 Hz bins) with parabolic interpolation.
+final class FineTone {
+    private let size = 16384
+    private let fs: Double
+    private let setup: vDSP_DFT_Setup
+    private var re: [Float], im: [Float], outRe: [Float], outIm: [Float]
 
-    private func lock(to hz: Double) {
-        tone = hz
-        resetDemod()
-        resetLevels()
+    init(sampleRate: Double) {
+        fs = sampleRate
+        setup = vDSP_DFT_zop_CreateSetup(nil, vDSP_Length(16384), .FORWARD)!
+        re = [Float](repeating: 0, count: 16384); im = re; outRe = re; outIm = re
     }
 
-    private func configureFilter() {
-        alpha = 1 - exp(-2 * Double.pi * (settings.bandwidthHz / 2) / sampleRate)
-    }
+    deinit { vDSP_DFT_DestroySetup(setup) }
 
-    private func resetDemod() {
-        phase = 0; i1 = 0; q1 = 0; i2 = 0; q2 = 0; acc = 0; accN = 0
-    }
-
-    private func resetLevels() {
-        hist.removeAll(); recentL.removeAll(); settleFrames = 0
-        keyState = false; run = 0; sinceMark = 0; markPeak = -999
-    }
-
-    private func settingsChanged(from old: DecoderSettings) {
-        if old.bandwidthHz != settings.bandwidthHz { configureFilter() }
-        if old.autoTone != settings.autoTone || (!settings.autoTone && old.toneHz != settings.toneHz) {
-            if settings.autoTone { tone = nil; toneDetector.reset() } else { lock(to: settings.toneHz) }
+    func measure(_ x: [Float], near f0: Double, span: Double) -> Double {
+        let n = min(x.count, size)
+        guard n > 64 else { return f0 }
+        for i in 0..<size { re[i] = 0; im[i] = 0 }
+        for i in 0..<n {
+            let w = Float(0.5 - 0.5 * cos(2 * Double.pi * Double(i) / Double(n - 1)))
+            re[i] = x[x.count - n + i] * w
         }
-        if old.autoSpeed != settings.autoSpeed || (!settings.autoSpeed && old.manualWPM != settings.manualWPM) {
-            if settings.autoSpeed { dot = nil; marks.removeAll(); warm = nil }
-            else { dot = 1.2 / max(5, min(60, settings.manualWPM)); warm = nil }
+        vDSP_DFT_Execute(setup, re, im, &outRe, &outIm)
+        let df = fs / Double(size)
+        let lo = max(1, Int((f0 - span) / df)), hi = min(size / 2 - 2, Int((f0 + span) / df))
+        guard hi > lo else { return f0 }
+        var best = lo, bestP: Float = -1
+        for k in lo...hi {
+            let p = outRe[k] * outRe[k] + outIm[k] * outIm[k]
+            if p > bestP { bestP = p; best = k }
         }
+        func lp(_ k: Int) -> Double { log(Double(outRe[k] * outRe[k] + outIm[k] * outIm[k]) + 1e-30) }
+        let a = lp(best - 1), b = lp(best), c = lp(best + 1), den = a - 2 * b + c
+        let off = den < 0 ? max(-0.5, min(0.5, 0.5 * (a - c) / den)) : 0
+        return (Double(best) + off) * df
     }
 }

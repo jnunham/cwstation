@@ -8,7 +8,8 @@ struct WaterfallView: View {
 
     var body: some View {
         WaterfallCanvas(waterfall: model.waterfall, tone: model.decoderStatus.toneHz,
-                        bandwidth: model.settings.decoder.bandwidthHz, keyDown: model.decoderStatus.keyDown) { hz in
+                        pitch: model.decoderStatus.pitchHz, candidates: model.decoderStatus.candidates,
+                        bandwidth: 70, keyDown: model.decoderStatus.keyDown) { hz in
             model.selectTone(hz)
         }
     }
@@ -17,6 +18,8 @@ struct WaterfallView: View {
 private struct WaterfallCanvas: View {
     @ObservedObject var waterfall: WaterfallModel
     let tone: Double?
+    let pitch: Double
+    let candidates: [Double]
     let bandwidth: Double
     let keyDown: Bool
     let onSelect: (Double) -> Void
@@ -29,6 +32,19 @@ private struct WaterfallCanvas: View {
                     .interpolation(.medium)
                     .frame(width: geo.size.width, height: geo.size.height)
 
+                // Pitch window: where the decoder looks first (±60 Hz).
+                let pz = xFor(pitch - 60, width: geo.size.width), pw = xFor(pitch + 60, width: geo.size.width) - pz
+                Rectangle()
+                    .strokeBorder(Color.white.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                    .frame(width: max(2, pw), height: geo.size.height)
+                    .offset(x: pz)
+                // Other CW signals the decoder can see: click one to decode it.
+                ForEach(candidates.filter { tone == nil || abs($0 - tone!) > 30 }, id: \.self) { c in
+                    Image(systemName: "arrowtriangle.down.fill")
+                        .font(.system(size: 8))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .offset(x: xFor(c, width: geo.size.width) - 4, y: 1)
+                }
                 if let t = tone {
                     let x = xFor(t, width: geo.size.width)
                     let w = max(2, CGFloat(bandwidth / (waterfall.maxHz - waterfall.minHz)) * geo.size.width)
