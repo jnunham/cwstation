@@ -113,49 +113,88 @@ private struct MacroSettings: View {
     @EnvironmentObject var model: AppModel
     @State private var selection: UUID?
 
-    var body: some View {
-        HStack(alignment: .top) {
-            VStack {
-                List(selection: $selection) {
-                    ForEach(model.settings.macros) { m in
-                        HStack {
-                            Text(m.label)
-                            Spacer()
-                            if let n = m.functionKey { Text("F\(n)").foregroundStyle(.secondary) }
-                        }
-                        .tag(m.id)
-                    }
-                    .onMove { model.settings.macros.move(fromOffsets: $0, toOffset: $1) }
-                }
-                HStack {
-                    Button { let m = Macro(label: "New", text: ""); model.settings.macros.append(m); selection = m.id } label: { Image(systemName: "plus") }
-                    Button { model.settings.macros.removeAll { $0.id == selection }; selection = nil } label: { Image(systemName: "minus") }
-                        .disabled(selection == nil)
-                    Spacer()
-                    Button("Restore defaults") { model.settings.macros = MacroExpander.defaults }
-                }
-                .buttonStyle(.borderless)
-            }
-            .frame(width: 200)
+    private var setIndex: Int { model.settings.activeMacroSetIndex }
 
-            if let i = model.settings.macros.firstIndex(where: { $0.id == selection }) {
-                Form {
-                    TextField("Label", text: $model.settings.macros[i].label)
-                    Picker("Shortcut", selection: $model.settings.macros[i].functionKey) {
-                        Text("None").tag(Int?.none)
-                        ForEach(1...12, id: \.self) { Text("F\($0)").tag(Int?.some($0)) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Picker("Macro set", selection: Binding(
+                    get: { model.settings.macroSets[setIndex].id },
+                    set: { model.activateMacroSet($0); selection = nil })) {
+                    ForEach(model.settings.macroSets) { Text($0.name).tag($0.id) }
+                }
+                .frame(maxWidth: 280)
+                TextField("Name", text: $model.settings.macroSets[setIndex].name)
+                    .frame(maxWidth: 180)
+                Menu("Add") {
+                    ForEach(MacroSet.presets, id: \.name) { preset in
+                        Button(preset.name) {
+                            let set = preset.make()
+                            model.settings.macroSets.append(set)
+                            model.activateMacroSet(set.id)
+                        }
                     }
-                    TextField("Text", text: $model.settings.macros[i].text, axis: .vertical).lineLimit(3...6)
-                    Text("Variables: " + MacroExpander.variables.map { "{\($0)}" }.joined(separator: " "))
-                        .font(.caption).foregroundStyle(.secondary)
-                    LabeledContent("Preview") {
-                        Text(MacroExpander.expand(model.settings.macros[i].text, context: model.settings.station).text)
-                            .font(.system(.body, design: .monospaced))
+                    Divider()
+                    Button("Copy of this set") {
+                        var set = model.settings.macroSets[setIndex]
+                        set = MacroSet(name: set.name + " copy", macros: set.macros.map { Macro(label: $0.label, text: $0.text, functionKey: $0.functionKey, clearsCall: $0.clearsCall) })
+                        model.settings.macroSets.append(set)
+                        model.activateMacroSet(set.id)
                     }
                 }
-                .formStyle(.grouped)
-            } else {
-                Text("Select a macro to edit").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                .fixedSize()
+                Button("Delete set") {
+                    let id = model.settings.macroSets[setIndex].id
+                    model.settings.macroSets.removeAll { $0.id == id }
+                    model.settings.activeMacroSetID = model.settings.macroSets.first?.id
+                    selection = nil
+                }
+                .disabled(model.settings.macroSets.count <= 1)
+            }
+
+            HStack(alignment: .top) {
+                VStack {
+                    List(selection: $selection) {
+                        ForEach(model.settings.macros) { m in
+                            HStack {
+                                Text(m.label)
+                                Spacer()
+                                if let n = m.functionKey { Text("F\(n)").foregroundStyle(.secondary) }
+                            }
+                            .tag(m.id)
+                        }
+                        .onMove { model.settings.macros.move(fromOffsets: $0, toOffset: $1) }
+                    }
+                    HStack {
+                        Button { let m = Macro(label: "New", text: ""); model.settings.macros.append(m); selection = m.id } label: { Image(systemName: "plus") }
+                        Button { model.settings.macros.removeAll { $0.id == selection }; selection = nil } label: { Image(systemName: "minus") }
+                            .disabled(selection == nil)
+                        Spacer()
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .frame(width: 200)
+
+                if let i = model.settings.macros.firstIndex(where: { $0.id == selection }) {
+                    Form {
+                        TextField("Label", text: $model.settings.macros[i].label)
+                        Picker("Shortcut", selection: $model.settings.macros[i].functionKey) {
+                            Text("None").tag(Int?.none)
+                            ForEach(1...12, id: \.self) { Text("F\($0)").tag(Int?.some($0)) }
+                        }
+                        TextField("Text", text: $model.settings.macros[i].text, axis: .vertical).lineLimit(3...6)
+                        Toggle("Clear Their call after sending (end of QSO)", isOn: $model.settings.macros[i].clearsCall)
+                        Text("Variables: " + MacroExpander.variables.map { "{\($0)}" }.joined(separator: " "))
+                            .font(.caption).foregroundStyle(.secondary)
+                        LabeledContent("Preview") {
+                            Text(MacroExpander.expand(model.settings.macros[i].text, context: model.settings.station).text)
+                                .font(.system(.body, design: .monospaced))
+                        }
+                    }
+                    .formStyle(.grouped)
+                } else {
+                    Text("Select a macro to edit").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
     }

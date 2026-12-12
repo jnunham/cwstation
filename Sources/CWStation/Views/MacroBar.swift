@@ -29,6 +29,14 @@ struct MacroBar: View {
                 }
                 .buttonStyle(.borderless)
                 Spacer()
+                // Switch between everyday and contest macros in one click.
+                Picker("Macros", selection: Binding(
+                    get: { model.settings.macroSets[model.settings.activeMacroSetIndex].id },
+                    set: { model.activateMacroSet($0) })) {
+                    ForEach(model.settings.macroSets) { set in Text(set.name).tag(set.id) }
+                }
+                .frame(maxWidth: 240)
+                .help("Macro set. Edit sets in Settings → Macros.")
             }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 8) {
                 ForEach(model.settings.macros) { m in

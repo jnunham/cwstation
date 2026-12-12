@@ -16,13 +16,25 @@ struct AppSettings: Codable, Equatable {
     var syncRadioSpeed = true
     var liveTyping = true                   // characters go to the queue as you type
     var station = MacroContext()
-    var macros = MacroExpander.defaults
+    var macroSets: [MacroSet] = [MacroSet.general(), MacroSet.arrl10m()]
+    var activeMacroSetID: UUID? = nil
+
+    /// The active set's macros (what the buttons and F-keys send).
+    var macros: [Macro] {
+        get { macroSets[activeMacroSetIndex].macros }
+        set { macroSets[activeMacroSetIndex].macros = newValue }
+    }
+
+    var activeMacroSetIndex: Int {
+        if macroSets.isEmpty { return 0 }
+        return macroSets.firstIndex { $0.id == activeMacroSetID } ?? 0
+    }
 
     init() {}
 
     enum CodingKeys: String, CodingKey {
         case catPortPath, keyingPortPath, keyingSignal, demoRadio, audioDeviceUID, decoder, timing
-        case syncRadioSpeed, liveTyping, station, macros
+        case syncRadioSpeed, liveTyping, station, macros, macroSets, activeMacroSetID
     }
 
     /// Every field is optional on load, so settings saved by an older or newer version never wipe
@@ -40,7 +52,32 @@ struct AppSettings: Codable, Equatable {
         syncRadioSpeed = (try? c.decodeIfPresent(Bool.self, forKey: .syncRadioSpeed)) ?? d.syncRadioSpeed
         liveTyping = (try? c.decodeIfPresent(Bool.self, forKey: .liveTyping)) ?? d.liveTyping
         station = (try? c.decodeIfPresent(MacroContext.self, forKey: .station)) ?? d.station
-        macros = (try? c.decodeIfPresent([Macro].self, forKey: .macros)) ?? d.macros
+        if let sets = try? c.decodeIfPresent([MacroSet].self, forKey: .macroSets), !sets.isEmpty {
+            macroSets = sets
+            activeMacroSetID = try? c.decodeIfPresent(UUID.self, forKey: .activeMacroSetID)
+        } else if let legacy = try? c.decodeIfPresent([Macro].self, forKey: .macros), !legacy.isEmpty {
+            // Settings from before macro sets: keep the user's macros as the first set, add the contest preset.
+            macroSets = [MacroSet(name: "General / POTA", macros: legacy), MacroSet.arrl10m()]
+        } else {
+            macroSets = d.macroSets
+        }
+        if macroSets.isEmpty { macroSets = d.macroSets }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(catPortPath, forKey: .catPortPath)
+        try c.encodeIfPresent(keyingPortPath, forKey: .keyingPortPath)
+        try c.encode(keyingSignal, forKey: .keyingSignal)
+        try c.encode(demoRadio, forKey: .demoRadio)
+        try c.encodeIfPresent(audioDeviceUID, forKey: .audioDeviceUID)
+        try c.encode(decoder, forKey: .decoder)
+        try c.encode(timing, forKey: .timing)
+        try c.encode(syncRadioSpeed, forKey: .syncRadioSpeed)
+        try c.encode(liveTyping, forKey: .liveTyping)
+        try c.encode(station, forKey: .station)
+        try c.encode(macroSets, forKey: .macroSets)
+        try c.encodeIfPresent(activeMacroSetID, forKey: .activeMacroSetID)
     }
 
     static let key = "CWStation.settings.v1"
@@ -306,7 +343,12 @@ final class AppModel: ObservableObject {
         }
         macroWarning = nil
         send((keyer.pending.isEmpty && keyer.current.isEmpty ? "" : " ") + text + " ")
+        if m.clearsCall && isArmed {
+            settings.station.theirCall = ""   // ready for the next station
+        }
     }
+
+    func activateMacroSet(_ id: UUID) { settings.activeMacroSetID = id }
 
     /// Which fields the macros use, so the main window can flag empty ones.
     var fieldsUsedByMacros: Set<String> {
