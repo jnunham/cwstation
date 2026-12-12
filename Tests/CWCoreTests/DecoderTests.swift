@@ -68,6 +68,41 @@ final class DecoderTests: XCTestCase {
         }
     }
 
+    /// Static crashes: Poisson bursts of decaying broadband noise, 15–35 dB above the noise.
+    private func crashes(count n: Int, snr: Double, rate: Double, seed: UInt64) -> [Float] {
+        var rng = SplitMix64(seed: seed)
+        let sigma = sqrt(0.5 / pow(10, snr / 10) * 4000 / 2500)
+        var out = [Float](repeating: 0, count: n)
+        var t = 0.0
+        while true {
+            t += -log(max(1e-12, rng.uniform())) / rate
+            let i = Int(t * 8000)
+            if i >= n { break }
+            let tau = (0.001 + 0.005 * rng.uniform()) * 8000
+            let amp = sigma * pow(10, (15 + 20 * rng.uniform()) / 20)
+            for j in 0..<min(240, n - i) { out[i + j] += Float(rng.gaussian() * amp * exp(-Double(j) / tau)) }
+        }
+        return out
+    }
+
+    /// (correct characters shown, reference length, characters shown), ignoring spaces.
+    static func alignment(_ ref: String, _ hyp: String) -> (match: Int, ref: Int, shown: Int) {
+        let a = Array(ref.replacingOccurrences(of: " ", with: "")), b = Array(hyp.replacingOccurrences(of: " ", with: ""))
+        let n = a.count, m = b.count
+        var D = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
+        for i in 0...n { D[i][0] = i }
+        for j in 0...m { D[0][j] = j }
+        if n > 0 && m > 0 {
+            for i in 1...n { for j in 1...m { D[i][j] = min(D[i - 1][j] + 1, D[i][j - 1] + 1, D[i - 1][j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)) } }
+        }
+        var i = n, j = m, match = 0
+        while i > 0 && j > 0 {
+            if D[i][j] == D[i - 1][j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1) { if a[i - 1] == b[j - 1] { match += 1 }; i -= 1; j -= 1 }
+            else if D[i][j] == D[i - 1][j] + 1 { i -= 1 } else { j -= 1 }
+        }
+        return (match, n, m)
+    }
+
     // MARK: Tests
 
     func testCleanSignalAcrossSpeeds() {
@@ -150,6 +185,40 @@ final class DecoderTests: XCTestCase {
         XCTAssertTrue(out.contains("N0XYZ"), out)
         XCTAssertFalse(out.contains("K1ABC"), out)
         XCTAssertEqual(d.status.pitchHz, 900)
+    }
+
+    /// Static crashes must not turn into extra dits, and copy must survive them.
+    func testStaticCrashes() {
+        var wrong = 0, matched = 0, total = 0
+        for seed: UInt64 in 0..<3 {
+            let sig = band([clean(Self.text, wpm: 20, tone: 600, seed: seed + 1)], snr: 8, seed: seed + 10)
+            let qrn = crashes(count: sig.count, snr: 8, rate: 4, seed: seed + 20)
+            let (out, d) = decode(zip(sig, qrn).map { $0 + $1 })
+            let a = Self.alignment(Self.text, out)
+            wrong += a.shown - a.match; matched += a.match; total += a.ref
+            XCTAssertTrue(d.status.staticCrashes, "static crashes should be detected")
+        }
+        XCTAssertLessThanOrEqual(wrong, 12, "too many wrong characters shown")
+        XCTAssertGreaterThanOrEqual(Double(matched) / Double(total), 0.7, "too much good copy lost")
+    }
+
+    func testStaticCrashesAloneShowNothing() {
+        var s = SignalSynth(); s.snrDB = 0; s.leadSeconds = 10
+        let noise = s.render("")
+        let qrn = crashes(count: noise.count, snr: 0, rate: 4, seed: 3)
+        XCTAssertEqual(decode(zip(noise, qrn).map { $0 + $1 }).0, "")
+    }
+
+    /// Squelch off streams every character as decoded (no word delay, nothing hidden).
+    func testSquelchOffShowsEverythingImmediately() {
+        var settings = DecoderSettings(); settings.squelch = 0
+        let d = CWDecoder(sampleRate: 8000, settings: settings)
+        var pieces: [String] = []
+        d.onText = { pieces.append($0) }
+        let audio = synth(wpm: 20, snr: 20)
+        for i in stride(from: 0, to: audio.count, by: 256) { d.process(Array(audio[i..<min(i + 256, audio.count)])) }
+        XCTAssertTrue(pieces.allSatisfy { $0.count == 1 || $0.hasPrefix("<") }, "expected single characters, got \(pieces.prefix(5))")
+        XCTAssertLessThanOrEqual(Self.cer(Self.text, pieces.joined().trimmingCharacters(in: .whitespaces)), 0.03)
     }
 
     func testFilterIsFourthOrderButterworth() {

@@ -48,9 +48,17 @@ struct DecoderStatusBar: View {
             .fixedSize()
             .help("Sending speed is detected automatically. Use this menu only to force a fixed speed.")
 
+            Divider().frame(height: 18)
+
+            SquelchControl(value: $model.settings.decoder.squelch)
+
             Spacer()
 
-            if st.detector == "robust" {
+            if st.staticCrashes {
+                Label("Static blanker", systemImage: "bolt.horizontal")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help("Static crashes detected: they're being blanked so they don't turn into dits.")
+            } else if st.detector == "robust" {
                 Label("Crowded band mode", systemImage: "shield.lefthalf.filled")
                     .font(.caption).foregroundStyle(.secondary)
                     .help("A strong nearby signal or a narrow filter was detected, so the decoder is using its interference-resistant detector.")
@@ -63,6 +71,25 @@ struct DecoderStatusBar: View {
         if !model.settings.decoder.autoSpeed { return "\(Int(model.settings.decoder.manualWPM)) WPM (fixed)" }
         return st.wpm.map { String(format: "%.0f WPM", $0) } ?? "— WPM"
     }
+}
+
+/// Squelch: 0 shows everything as it's decoded; higher values show only words the decoder is sure of.
+struct SquelchControl: View {
+    @Binding var value: Double
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("Squelch").font(.caption).foregroundStyle(.secondary)
+            Slider(value: $value, in: 0...10, step: 1).frame(width: 110)
+            Text(label).font(.caption.monospacedDigit()).frame(width: 34, alignment: .leading)
+        }
+        .help("Off: show everything as it's decoded, including guesses. Higher: only show words the decoder is confident about. 3 is the default.")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Squelch")
+        .accessibilityValue(label)
+    }
+
+    private var label: String { value <= 0 ? "Off" : "\(Int(value))" }
 }
 
 struct Meter: View {
@@ -103,7 +130,7 @@ struct DecodedTextView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    Text(model.decodedText.isEmpty ? " " : model.decodedText)
+                    (Text(model.decodedText) + Text(model.pendingWord).foregroundColor(.secondary))
                         .font(.system(size: 17, design: .monospaced))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -111,7 +138,7 @@ struct DecodedTextView: View {
                     Color.clear.frame(height: 1).id("end")
                 }
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
-                .onChange(of: model.decodedText) { proxy.scrollTo("end", anchor: .bottom) }
+                .onChange(of: model.decodedText + model.pendingWord) { proxy.scrollTo("end", anchor: .bottom) }
             }
         }
     }

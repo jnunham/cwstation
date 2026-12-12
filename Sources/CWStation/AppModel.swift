@@ -115,6 +115,8 @@ final class AppModel: ObservableObject {
 
     // Receive
     @Published var decodedText = ""
+    /// The word being decoded now, not yet judged by the quality gate (shown dimmed).
+    @Published var pendingWord = ""
     @Published var decoderStatus = DecoderStatus()
     /// True while the decoder is anchored to the radio's CW pitch; false after a click on the waterfall.
     @Published var pitchFromRadio = true
@@ -171,6 +173,7 @@ final class AppModel: ObservableObject {
                 if self.decodedText.count > 50_000 { self.decodedText = String(self.decodedText.suffix(40_000)) }
             }
         }
+        decoder.onPending = { [weak self] word in DispatchQueue.main.async { self?.pendingWord = word } }
         audio.onSamples = { [weak self] samples in self?.dsp.async { self?.processAudio(samples) } }
     }
 
@@ -406,7 +409,7 @@ final class AppModel: ObservableObject {
         settings.decoder.pitchHz = pitch
     }
 
-    func clearDecoded() { decodedText = "" }
+    func clearDecoded() { decodedText = ""; pendingWord = "" }
     func copyDecoded() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(decodedText, forType: .string)

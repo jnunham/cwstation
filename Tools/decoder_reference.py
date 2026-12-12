@@ -81,7 +81,7 @@ class Path:
         Ahi = 10 ** (self.hi / 20); Alo = 10 ** (self.lo / 20); A = 10 ** (L / 20)
         mid = Alo + 0.5 * (Ahi - Alo); h = 0.1 * (Ahi - Alo)
         on = self.state
-        if self.hi < self.npk + (1 if self.state else 3) or span < 6: on = False
+        if self.hi < self.npk + (1 if self.state else 3) + getattr(self, 'extra_gate', 0.0) or span < 6: on = False
         elif A > mid + h: on = True
         elif A < mid - h: on = False
         if on:

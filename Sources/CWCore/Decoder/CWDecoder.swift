@@ -8,10 +8,13 @@ public struct DecoderSettings: Equatable, Codable {
     public var pitchHz: Double = 600
     public var autoSpeed = true
     public var manualWPM: Double = 20
+    /// 0 = off (show everything), 3 = default, 10 = only solid copy. Raises both the word-quality bar
+    /// and, above 3, the detector's noise gate.
+    public var squelch: Double = 3
 
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case pitchHz, autoSpeed, manualWPM }
+    enum CodingKeys: String, CodingKey { case pitchHz, autoSpeed, manualWPM, squelch }
 
     /// Tolerant decoding so settings saved by older versions (which had other fields) still load.
     public init(from decoder: Decoder) throws {
@@ -19,6 +22,7 @@ public struct DecoderSettings: Equatable, Codable {
         pitchHz = try c.decodeIfPresent(Double.self, forKey: .pitchHz) ?? 600
         autoSpeed = try c.decodeIfPresent(Bool.self, forKey: .autoSpeed) ?? true
         manualWPM = try c.decodeIfPresent(Double.self, forKey: .manualWPM) ?? 20
+        squelch = (try? c.decodeIfPresent(Double.self, forKey: .squelch)) ?? 3
     }
 }
 
@@ -38,6 +42,8 @@ public struct DecoderStatus: Equatable {
     public var candidates: [Double] = []
     /// "sensitive" on an open band, "robust" with a narrow filter or a strong neighbour.
     public var detector = "sensitive"
+    /// Static crashes detected recently; the noise blanker is working.
+    public var staticCrashes = false
     public init() {}
 }
 
@@ -58,8 +64,17 @@ public struct DecoderStatus: Equatable {
 public final class CWDecoder {
     public let sampleRate: Double
     public var settings: DecoderSettings { didSet { settingsChanged(from: oldValue) } }
-    /// Decoded text as it is produced (characters, " ").
-    public var onText: ((String) -> Void)?
+    /// Text that passed the quality gate: a word at a time ("CQ "), or each character when squelch is off.
+    public var onText: ((String) -> Void)? {
+        get { gate.onText }
+        set { gate.onText = newValue }
+    }
+    /// The word being decoded right now, before it's judged (show it dimmed); "" when cleared.
+    public var onPending: ((String) -> Void)? {
+        get { gate.onPending }
+        set { gate.onPending = newValue }
+    }
+    private let gate: WordGate
     public private(set) var status = DecoderStatus()
 
     static let hop = 16
@@ -87,6 +102,16 @@ public final class CWDecoder {
     private var sig: [Bool]
     private var narrow = false
     private var crowded = false
+
+    // Noise blanker (static crashes).
+    private var instRing: [Double] = []
+    private var jumpRing: [Bool] = []
+    private var blankBaseline = 0.0
+    private var jumpFrames: [Int] = []
+    private var blankLeft = 0
+    private var staticActive = false
+    static let blankJump = 8.0        // quiet channels jump ≥ 9 dB within 8 ms
+    static let blankHold = 12         // frames (24 ms)
 
     // Activity history (10 ms smoothed, noise-referenced dB) per channel.
     private let histLen: Int
@@ -125,8 +150,20 @@ public final class CWDecoder {
         smBuf = Array(repeating: [Double](repeating: 0, count: Self.channels), count: 5)
         activity = [Double](repeating: 0, count: Self.channels)
         pitch = settings.pitchHz
+        gate = WordGate(squelch: settings.squelch)
         status.pitchHz = pitch
-        timing.emit = { [weak self] s in self?.emit(s) }
+        applySquelch()
+        wireTiming()
+    }
+
+    private func wireTiming() {
+        timing.emitChar = { [weak self] ch, snr, terr in self?.character(ch, snr: snr, timingError: terr) }
+        timing.emitSpace = { [weak self] in self?.gate.space() }
+    }
+
+    private func applySquelch() {
+        gate.squelch = settings.squelch
+        for p in paths { p.extraGate = max(0, settings.squelch - 3) * 0.5 }
     }
 
     // MARK: Control
@@ -150,7 +187,9 @@ public final class CWDecoder {
         bank.reset()
         paths.forEach { $0.reset() }
         timing = TimingClassifier(manualWPM: settings.autoSpeed ? nil : settings.manualWPM)
-        timing.emit = { [weak self] s in self?.emit(s) }
+        wireTiming()
+        gate.flush()
+        instRing.removeAll(); jumpRing.removeAll(); jumpFrames.removeAll(); blankLeft = 0; staticActive = false
         ringPos = 0; ringCount = 0; samplesInFrame = 0
         refHist.removeAll(); refRing.removeAll()
         slow = [Double](repeating: 0, count: Self.channels)
@@ -181,6 +220,7 @@ public final class CWDecoder {
         frames += 1
         let p = bank.takeFrame()
         let ref = noiseReference(p)
+        let jumped = detectStaticCrash()
 
         // Activity history.
         let K = Self.channels
@@ -198,10 +238,13 @@ public final class CWDecoder {
         if frames % 50 == 0 && filled > 400 { replayed = selectSignal() }
 
         if tone != nil && !replayed {
+            if jumped { blankLeft = Self.blankHold }
+            let blank = blankLeft > 0
+            if blankLeft > 0 { blankLeft -= 1 }
             for (i, path) in paths.enumerated() {
                 let pw = path.takeFrame()
-                path.level(pw, ref: ref, unit: timing.unit) { [unowned self] mark, d in
-                    if i == self.active { self.deliver(mark, d) }
+                path.level(pw, ref: ref, unit: timing.unit, blank: blank) { [unowned self] mark, d, snr in
+                    if i == self.active { self.deliver(mark, d, snr) }
                 }
             }
             maybeChangeDetector()
@@ -209,8 +252,30 @@ public final class CWDecoder {
         if frames % 25 == 0 { updateStatus() }
     }
 
-    private func deliver(_ isMark: Bool?, _ d: Double) {
-        if let m = isMark { timing.interval(m, d) } else { timing.gapRunning(d) }
+    private func deliver(_ isMark: Bool?, _ d: Double, _ snr: Double?) {
+        if let m = isMark { timing.interval(m, d, snr: snr) } else { timing.gapRunning(d) }
+    }
+
+    /// A static crash lifts the quiet channels by ≥ 9 dB within 8 ms; AGC recovery and CW never do.
+    /// Returns true on the frame a crash starts. Three crashes in 5 s also select the robust detector.
+    private func detectStaticCrash() -> Bool {
+        let inst = refHist.last ?? 0
+        instRing.append(inst)
+        if instRing.count > 800 { instRing.removeFirst(instRing.count - 800) }
+        if frames % 10 == 0 || frames == 1 { blankBaseline = median(Array(instRing.suffix(100))) }
+        var jump = false
+        if instRing.count > 5 {
+            let prev = instRing[(instRing.count - 5)..<(instRing.count - 1)].min() ?? inst
+            jump = inst > Self.blankJump * prev && inst > Self.blankJump / 2 * blankBaseline
+        }
+        jumpRing.append(jump)
+        if jumpRing.count > 800 { jumpRing.removeFirst(jumpRing.count - 800) }
+        if jump && (jumpFrames.last.map { frames - $0 > 10 } ?? true) { jumpFrames.append(frames) }
+        jumpFrames.removeAll { frames - $0 >= 2500 }
+        let wasActive = staticActive
+        staticActive = jumpFrames.count >= 3
+        if staticActive != wasActive { updateWanted() }
+        return jump
     }
 
     private func maybeChangeDetector() {
@@ -261,7 +326,7 @@ public final class CWDecoder {
             crowded = false
             for k in 0..<Self.channels where sig[k] && abs(channelHz(k) - t) > 150 { crowded = true; break }
         }
-        wanted = (narrow || crowded) ? 1 : 0
+        wanted = (narrow || crowded || staticActive) ? 1 : 0
     }
 
     // MARK: Signal selection
@@ -328,8 +393,9 @@ public final class CWDecoder {
         let audio = ringChronological()
         tone = exact ?? (audio.count > 2048 ? fine.measure(audio, near: channelHz(k), span: 45) : channelHz(k))
         paths.forEach { $0.reset() }
+        gate.flush()
         timing = TimingClassifier(manualWPM: settings.autoSpeed ? nil : settings.manualWPM)
-        timing.emit = { [weak self] s in self?.emit(s) }
+        wireTiming()
         updateWanted()
         active = wanted
         replay(audio)
@@ -352,25 +418,30 @@ public final class CWDecoder {
         let count = powers[0].count
         var refs = Array(refRing.suffix(count))
         if refs.count < count { refs = Array(repeating: refs.first ?? 1, count: count - refs.count) + refs }
+        var jumps = Array(jumpRing.suffix(count))
+        if jumps.count < count { jumps = Array(repeating: false, count: count - jumps.count) + jumps }
+        var hold = 0
         for f in 0..<count {
+            if jumps[f] { hold = Self.blankHold }
+            let blank = hold > 0
+            if hold > 0 { hold -= 1 }
             for (i, p) in paths.enumerated() {
-                p.level(powers[i][f], ref: refs[f], unit: timing.unit) { [unowned self] mark, d in
-                    if i == self.active { self.deliver(mark, d) }
+                p.level(powers[i][f], ref: refs[f], unit: timing.unit, blank: blank) { [unowned self] mark, d, snr in
+                    if i == self.active { self.deliver(mark, d, snr) }
                 }
             }
         }
+        blankLeft = hold
     }
 
     // MARK: Output and status
 
     private var recentKnown: [Bool] = []
 
-    private func emit(_ s: String) {
-        if s != " " {
-            recentKnown.append(s != "*")
-            if recentKnown.count > 30 { recentKnown.removeFirst() }
-        }
-        onText?(s)
+    private func character(_ ch: String, snr: Double, timingError: Double) {
+        recentKnown.append(ch != "*")
+        if recentKnown.count > 30 { recentKnown.removeFirst() }
+        gate.character(ch, snr: snr, timingError: timingError)
     }
 
     private func updateStatus() {
@@ -383,6 +454,7 @@ public final class CWDecoder {
         status.level = max(0, min(1, (p.lastLevel - p.lo) / 30))
         status.detector = active == 1 ? "robust" : "sensitive"
         status.candidates = stableCandidates.map(channelHz)
+        status.staticCrashes = staticActive
         let silent = Double(p.sinceMark) * dt
         if tone == nil || silent > 5 {
             status.confidence = max(0, status.confidence - 0.02)
@@ -397,8 +469,13 @@ public final class CWDecoder {
     private func settingsChanged(from old: DecoderSettings) {
         if old.pitchHz != settings.pitchHz { pitch = settings.pitchHz; status.pitchHz = pitch }
         if old.autoSpeed != settings.autoSpeed || old.manualWPM != settings.manualWPM {
+            gate.flush()
             timing = TimingClassifier(manualWPM: settings.autoSpeed ? nil : max(5, min(60, settings.manualWPM)))
-            timing.emit = { [weak self] s in self?.emit(s) }
+            wireTiming()
+        }
+        if old.squelch != settings.squelch {
+            if settings.squelch <= 0 { gate.flush() }
+            applySquelch()
         }
     }
 
@@ -536,6 +613,10 @@ final class DetectorPath {
     private var lh: [Double] = []
     private var lsm: [Double] = []
     private(set) var lastLevel = 0.0
+    /// Squelch above the default raises the noise gate by this many dB.
+    var extraGate = 0.0
+    private var snrAcc = 0.0
+    private var snrN = 0
 
     init(robust: Bool, sampleRate: Double) {
         self.robust = robust
@@ -547,7 +628,7 @@ final class DetectorPath {
     func reset() {
         phase = 0; s = [Double](repeating: 0, count: 8); acc = 0; n = 0
         lo = 0; hi = 0; npk = 0; settle = 0; keyDown = false; run = 0; sinceMark = 0
-        markPeak = -999; offRun = 0; lh = []; lsm = []
+        markPeak = -999; offRun = 0; lh = []; lsm = []; snrAcc = 0; snrN = 0
     }
 
     @inline(__always) func push(_ x: Double, tone: Double) {
@@ -578,8 +659,31 @@ final class DetectorPath {
         return p
     }
 
-    /// `sink(true/false, seconds)` for a finished mark/gap, `sink(nil, gapSoFar)` while in a gap.
-    func level(_ pw: Double, ref: Double, unit u: Double, sink: (Bool?, Double) -> Void) {
+    /// `sink(true, seconds, markSNR)` / `sink(false, seconds, nil)` for a finished mark/gap,
+    /// `sink(nil, gapSoFar, nil)` while in a gap. `blank`: a static crash is passing; hold the state.
+    func level(_ pw: Double, ref: Double, unit u: Double, blank: Bool, sink: (Bool?, Double, Double?) -> Void) {
+        let dt = 16.0 / 8000
+        if blank && settle > 25 {
+            run += 1
+            if !keyDown { sink(nil, Double(run) * dt, nil) }
+            return
+        }
+        withoutActuallyEscaping(sink) { out in
+            let emit: (Bool?, Double) -> Void = { mark, d in
+                if mark == true {
+                    let snr = self.snrN > 0 ? self.snrAcc / Double(self.snrN) : 0
+                    self.snrAcc = 0; self.snrN = 0
+                    out(true, d, snr)
+                } else {
+                    out(mark, d, nil)
+                }
+            }
+            step(pw, ref: ref, unit: u, sink: emit)
+        }
+        if keyDown, let last = lh.last { snrAcc += last - lo; snrN += 1 }
+    }
+
+    private func step(_ pw: Double, ref: Double, unit u: Double, sink: (Bool?, Double) -> Void) {
         let dt = 16.0 / 8000
         let z = 10 * log10((robust ? pw / ref : pw) + 1e-20)
         let k = max(1, Int((min(0.012, max(0.002, 0.25 * u)) / dt).rounded()))
@@ -600,7 +704,7 @@ final class DetectorPath {
         let aHi = pow(10, hi / 20), aLo = pow(10, lo / 20), a = pow(10, L / 20)
         let mid = aLo + 0.5 * (aHi - aLo), h = 0.1 * (aHi - aLo)
         var on = keyDown
-        if hi < npk + (keyDown ? 1 : 3) || span < 6 { on = false }
+        if hi < npk + (keyDown ? 1 : 3) + extraGate || span < 6 { on = false }
         else if a > mid + h { on = true }
         else if a < mid - h { on = false }
         if on {
@@ -641,13 +745,16 @@ final class DetectorPath {
 
 /// Mark/space classifier: speed by grid search, dit/dah and gap boundaries adapted to the sender.
 final class TimingClassifier {
-    var emit: ((String) -> Void)?
+    /// (character, mean mark SNR dB, mean element timing error) — "*" for an unknown pattern.
+    var emitChar: ((String, Double, Double) -> Void)?
+    var emitSpace: (() -> Void)?
+    private var elements: [(snr: Double, terr: Double)] = []
     private(set) var dot: Double?
     private(set) var fit = 1.0
     private let manual: Bool
     private var marks: [Double] = []
     private var gaps: [Double] = []
-    private var warm: [(Bool, Double)]?
+    private var warm: [(Bool, Double, Double?)]?
     private var symbol = ""
     private var spaceEmitted = 2
     private var markSplit: Double?
@@ -671,17 +778,17 @@ final class TimingClassifier {
 
     var unit: Double { dot ?? 0.06 }
 
-    func interval(_ isMark: Bool, _ d: Double) {
+    func interval(_ isMark: Bool, _ d: Double, snr: Double? = nil) {
         if warm != nil {
             if isMark && d < 0.012 { return }
-            warm!.append((isMark, d))
+            warm!.append((isMark, d, snr))
             if isMark { marks.append(d) } else { gaps.append(d) }
             if marks.count >= 6 {
                 dot = 0.06
                 update(force: true)
                 let events = warm!
                 warm = nil
-                for (m, x) in events { if m { mark(x) } else { gapRunning(x) } }
+                for (m, x, q) in events { if m { mark(x, snr: q ?? 0) } else { gapRunning(x) } }
             }
             return
         }
@@ -690,7 +797,7 @@ final class TimingClassifier {
             marks.append(d)
             if marks.count > 24 { marks.removeFirst(marks.count - 24) }
             if !manual { update(force: false) }
-            mark(d)
+            mark(d, snr: snr ?? 0)
         } else {
             if d < 10 * unit {
                 gaps.append(d)
@@ -700,8 +807,10 @@ final class TimingClassifier {
         }
     }
 
-    private func mark(_ d: Double) {
+    private func mark(_ d: Double, snr: Double) {
         symbol += d < (markSplit ?? 2 * unit) ? "." : "-"
+        let u = unit
+        elements.append((snr, min(abs(log(d / u)), abs(log(d / (3 * u))))))
         spaceEmitted = 0
     }
 
@@ -711,13 +820,17 @@ final class TimingClassifier {
         let cs = charSplit ?? 2 * u
         if !symbol.isEmpty && g > cs {
             let decoded = symbol.count <= 8 ? MorseCode.decode(symbol) : nil
-            emit?(decoded ?? "*")
+            let n = Double(max(1, elements.count))
+            let snr = elements.isEmpty ? 0 : elements.map(\.snr).reduce(0, +) / n
+            let terr = elements.isEmpty ? 1 : elements.map(\.terr).reduce(0, +) / n
+            emitChar?(decoded ?? "*", snr, terr)
+            elements.removeAll()
             symbol = ""
             spaceEmitted = 1
         }
         let ws = charSplit != nil ? min(max(2.4 * cs, 4 * u), 6.5 * u) : 5 * u
         if spaceEmitted == 1 && g > ws {
-            emit?(" ")
+            emitSpace?()
             spaceEmitted = 2
         }
     }
