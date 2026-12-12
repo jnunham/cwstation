@@ -453,7 +453,9 @@ public final class CWDecoder {
         let c = chains[leader], p = c.path
         status.toneHz = tone
         status.pitchHz = pitch
-        status.wpm = c.timing.dot.map { 1.2 / $0 }
+        // Speed shown = median of the three detectors' estimates (one filter can skew its own).
+        let speeds = chains.compactMap { $0.timing.dot.map { 1.2 / $0 } }
+        status.wpm = speeds.isEmpty ? nil : median(speeds)
         status.snrDB = max(0, p.hi - p.lo)
         status.keyDown = p.keyDown
         status.level = max(0, min(1, (p.lastLevel - p.lo) / 30))
