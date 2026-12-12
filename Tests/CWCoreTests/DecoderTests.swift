@@ -146,8 +146,7 @@ final class DecoderTests: XCTestCase {
     func testClickSelectsAnotherSignal() {
         let a = clean("TEST DE K1ABC", wpm: 22, tone: 500)
         let b = clean("CQ CQ DE N0XYZ N0XYZ K", wpm: 28, tone: 900, seed: 7)
-        let n = min(a.count, b.count)
-        let (out, d) = decode(band([Array(a[0..<n]), Array(b[0..<n])], snr: 10), at: 40, click: 900)
+        let (out, d) = decode(band([a, b], snr: 10), at: 40, click: 900)
         XCTAssertTrue(out.contains("N0XYZ"), out)
         XCTAssertFalse(out.contains("K1ABC"), out)
         XCTAssertEqual(d.status.pitchHz, 900)
