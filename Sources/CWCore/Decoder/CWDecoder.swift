@@ -652,7 +652,16 @@ final class TimingClassifier {
     private var spaceEmitted = 2
     private var markSplit: Double?
     private var charSplit: Double?
-    private static let grid: [Double] = (0..<80).map { exp(log(0.02) + (log(0.24) - log(0.02)) * Double($0) / 79) }
+    /// 80 candidate dit lengths, log-spaced from 20 ms (60 WPM) to 240 ms (5 WPM).
+    private static let grid: [Double] = {
+        let lo: Double = log(0.02), hi: Double = log(0.24)
+        var g: [Double] = []
+        for i in 0..<80 {
+            let f: Double = Double(i) / 79
+            g.append(exp(lo + (hi - lo) * f))
+        }
+        return g
+    }()
 
     init(manualWPM: Double?) {
         manual = manualWPM != nil
@@ -767,7 +776,8 @@ final class FineTone {
         guard n > 64 else { return f0 }
         for i in 0..<size { re[i] = 0; im[i] = 0 }
         for i in 0..<n {
-            let w = Float(0.5 - 0.5 * cos(2 * Double.pi * Double(i) / Double(n - 1)))
+            let phase: Double = 2 * Double.pi * Double(i) / Double(n - 1)
+            let w = Float(0.5 - 0.5 * cos(phase))
             re[i] = x[x.count - n + i] * w
         }
         vDSP_DFT_Execute(setup, re, im, &outRe, &outIm)
